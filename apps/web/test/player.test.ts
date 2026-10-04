@@ -128,6 +128,36 @@ describe('PingPongPlayer', () => {
     expect(events.some((e) => e.type === 'ended')).toBe(true);
   });
 
+  it('ignores an ended fired by the idle element (no skip, no double-advance)', () => {
+    const { player, fireA, fireB } = makePlayerWithQueue();
+    const chunkChanges: number[] = [];
+    player.on((e) => {
+      if (e.type === 'chunkChange') chunkChanges.push(e.chunkIdx);
+    });
+    player.loadQueue(
+      [
+        { url: 'u1', chunkIdx: 0 },
+        { url: 'u2', chunkIdx: 1 },
+        { url: 'u3', chunkIdx: 2 },
+      ],
+      0,
+    );
+    player.play();
+
+    // A stray ended from the idle element must not advance the queue.
+    fireB('ended');
+    expect(player.currentChunkIdx).toBe(0);
+    expect(chunkChanges).toEqual([0]);
+
+    // The active element's ended advances exactly one chunk...
+    fireA('ended');
+    expect(player.currentChunkIdx).toBe(1);
+    // ...and a second ended from the (now idle) element must not advance again.
+    fireA('ended');
+    expect(player.currentChunkIdx).toBe(1);
+    expect(chunkChanges).toEqual([0, 1]);
+  });
+
   it('extendQueue appends unseen tracks and preloads the next one', () => {
     const { player, a, b } = makePlayerWithQueue();
     player.loadQueue([{ url: 'u1', chunkIdx: 0 }], 0);

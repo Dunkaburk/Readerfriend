@@ -64,8 +64,21 @@ export class PingPongPlayer {
     this.elements = [createElement(), createElement()];
     for (const el of this.elements) {
       el.preload = 'auto';
-      el.addEventListener('ended', () => this.onEnded());
-      el.addEventListener('error', () => this.handlers.forEach((h) => h({ type: 'error', error: new Error('Audio element error') })));
+      // Only the ACTIVE element's ended advances the queue: a stray ended
+      // from the idle element (e.g. a stale preloaded src) must not skip a
+      // chunk, and a second ended from an already-swapped element must not
+      // double-advance.
+      el.addEventListener('ended', () => {
+        if (this.elements[this.activeIdx] === el) this.onEnded();
+      });
+      // Same for errors: an idle element erroring on a stale/revoked src
+      // (revocation lags the swap) must not abort playback; a real failure
+      // surfaces when the element is active again.
+      el.addEventListener('error', () => {
+        if (this.elements[this.activeIdx] === el) {
+          this.handlers.forEach((h) => h({ type: 'error', error: new Error('Audio element error') }));
+        }
+      });
       // A new resource load resets playbackRate to defaultPlaybackRate
       // (verified on Chromium: preloadNext assigns a fresh src at every chunk
       // swap, which audibly reverted the speed while the UI still showed it).

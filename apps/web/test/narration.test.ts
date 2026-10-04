@@ -87,11 +87,13 @@ vi.mock('../src/audio/audioStore', () => {
 });
 
 const { useNarration } = await import('../src/state/narration');
-const { generateAndCache, __cache } = await import('../src/audio/audioStore');
+const { generateAndCache, getCachedChunkAudio, __cache } = await import('../src/audio/audioStore');
 const { generationQueue } = await import('../src/audio/generationQueue');
+const { PingPongPlayer } = await import('../src/audio/player');
 
 const cache = __cache as Map<string, Blob>;
 const generate = generateAndCache as ReturnType<typeof vi.fn>;
+const getCached = getCachedChunkAudio as ReturnType<typeof vi.fn>;
 const queue = generationQueue as ReturnType<typeof vi.fn> & {
   isQueued(b: string, c: number, i: number): boolean;
   __emit(): void;
@@ -189,5 +191,100 @@ describe('narration seek', () => {
     expect(s.chunkIdx).toBe(0);
     expect(s.waiting).toBe(false);
     expect(s.playing).toBe(true);
+  });
+});
+
+describe('narration queue integrity', () => {
+  /** Rebuild the player's queue from recorded loadQueue/extendQueue calls. */
+  function trackPlayerQueue(): () => number[] {
+    const calls: Array<{ kind: 'load' | 'extend'; idxs: number[] }> = [];
+    const realLoad = PingPongPlayer.prototype.loadQueue;
+    const realExtend = PingPongPlayer.prototype.extendQueue;
+    vi.spyOn(PingPongPlayer.prototype, 'loadQueue').mockImplementation(function (
+      this: PingPongPlayer,
+      tracks,
+      startIndex,
+    ) {
+      calls.push({ kind: 'load', idxs: tracks.map((t) => t.chunkIdx) });
+      return realLoad.call(this, tracks, startIndex);
+    });
+    vi.spyOn(PingPongPlayer.prototype, 'extendQueue').mockImplementation(function (
+      this: PingPongPlayer,
+      tracks,
+    ) {
+      calls.push({ kind: 'extend', idxs: tracks.map((t) => t.chunkIdx) });
+      return realExtend.call(this, tracks);
+    });
+    return () => {
+      const lastLoad = calls.map((c) => c.kind).lastIndexOf('load');
+      if (lastLoad === -1) return [];
+      const base = calls[lastLoad]!.idxs;
+      const seen = new Set(base);
+      const queue = [...base];
+      for (const c of calls.slice(lastLoad + 1)) {
+        for (const idx of c.idxs) {
+          if (!seen.has(idx)) {
+            seen.add(idx);
+            queue.push(idx);
+          }
+        }
+      }
+      return queue;
+    };
+  }
+
+  it('re-queues already-resolved chunks after a seek — the queue must stay contiguous', async () => {
+    // Eight cached chunks: the first pass prefetches five ahead, so after any
+    // seek the refreshed queue runs into already-resolved territory.
+    const many = Array.from({ length: 8 }, (_, i) => ({
+      chunkIdx: i,
+      charStart: i * 100,
+      charEnd: (i + 1) * 100,
+      text: String.fromCharCode(97 + i).repeat(100),
+    }));
+    for (const c of many) cache.set(`b:0:${c.chunkIdx}`, new Blob(['x']));
+
+    const queueOf = trackPlayerQueue();
+    await useNarration.getState().start('b', 0, 'Chapter 1', many, 0);
+    // Let the initial prefetch settle fully, like a real session (IndexedDB
+    // reads are ms-scale, so in production the seek below always runs against
+    // a completed prefetch — instant mocked reads would otherwise race it).
+    await new Promise((r) => setTimeout(r, 25));
+
+    // A seek back into prefetched territory (skip button, ⏮, tap): every
+    // playChunk resets the player's queue to one track. refreshAhead used to
+    // skip the still-cached chunks instead of re-queueing them, opening a
+    // hole — the next chunk boundary then leapt ahead past several chunks.
+    useNarration.getState().seekToChunk(1);
+    await vi.waitFor(() => {
+      // AHEAD_CHUNKS=5 from position 1: [1] + re-queued 2..6, contiguous.
+      // (The old bug produced [1, 6] — chunks 2..5 skipped as "already
+      // resolved", so the next boundary leapt past four chunks.)
+      expect(queueOf()).toEqual([1, 2, 3, 4, 5, 6]);
+    });
+  });
+
+  it('a superseded cached-path playChunk does not hijack a new session', async () => {
+    cache.set('b:0:1', new Blob(['c1']));
+    await useNarration.getState().start('b', 0, 'Chapter 1', chunks, 0);
+
+    // Park chunk 1's cache read mid-flight.
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    getCached.mockImplementationOnce(() => gate.then(() => cache.get('b:0:1') ?? null));
+    useNarration.getState().seekToChunk(1);
+    await new Promise((r) => setTimeout(r, 10)); // let it reach the gated await
+
+    // Restart the session while the stale playChunk is parked.
+    await useNarration.getState().start('b', 0, 'Chapter 1', chunks, 0);
+    expect(useNarration.getState().chunkIdx).toBe(0);
+
+    release();
+    await new Promise((r) => setTimeout(r, 25));
+
+    // The stale request must not re-point the NEW session's player at chunk 1.
+    expect(useNarration.getState().chunkIdx).toBe(0);
   });
 });

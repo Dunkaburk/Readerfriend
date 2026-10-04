@@ -259,6 +259,10 @@ async function playChunk(
   if (!chunk) return;
 
   let blob = await getCachedChunkAudio(sess.bookId, sess.chapterIdx, chunkIdx);
+  // Superseded while the cache read was in flight — a newer tap/skip or a
+  // session restart (stop + start). Without this the stale request loads its
+  // chunk into whatever player exists by then, hijacking the new session.
+  if (session !== sess || seq !== playRequestSeq) return;
   if (!blob) {
     // §9.3: pause, show the spinner, resume when the chunk arrives. The
     // playhead chunk generates with user priority through the rate-limited
@@ -278,8 +282,11 @@ async function playChunk(
     }
   }
 
-  const url = URL.createObjectURL(blob);
-  urls.set(chunkIdx, url);
+  // Reuse the chunk's live object URL when one exists (a seek back into
+  // already-resolved territory) — a fresh URL per seek just leaks the old one.
+  const existing = urls.get(chunkIdx);
+  const url = existing ?? URL.createObjectURL(blob);
+  if (!existing) urls.set(chunkIdx, url);
   player.loadQueue([{ url, chunkIdx }], 0);
   if (opts.startMs) player.seek(opts.startMs);
   useNarration.setState({
@@ -338,18 +345,34 @@ function waitForChunk(chunkIdx: number): Promise<Blob | null> {
  * ahead of the playhead from local/server cache, and enqueue generation for
  * the first one that has no audio yet. Processing stops at the first gap so
  * the queue stays contiguous — later refreshes fill it as chunks land.
+ *
+ * Chunks resolved earlier must be RE-QUEUED, not skipped: loadQueue resets
+ * the queue to a single track on every seek (skip buttons, taps), while
+ * their object URLs stay live in `urls` until the playhead moves past them.
+ * Skipping a still-live chunk opens a hole in the queue, and the next chunk
+ * boundary leaps ahead past several chunks (the "skip ahead" bug).
  */
 async function refreshAhead(): Promise<void> {
-  if (!session || !player) return;
   const sess = session;
+  const p = player;
+  if (!sess || !p) return;
   const cur = useNarration.getState().chunkIdx;
   if (cur === null) return;
   const pos = sess.order.indexOf(cur);
 
-  const queued = new Set(player.queuedIdxs());
+  const queued = new Set(p.queuedIdxs());
   for (let k = 1; k <= AHEAD_CHUNKS && pos + k < sess.order.length; k++) {
+    // A chapter change or restart while an await is in flight: this refresh
+    // belongs to the old session — the new one must feed its own player.
+    if (session !== sess || player !== p) return;
     const idx = sess.order[pos + k]!;
-    if (urls.has(idx) || queued.has(idx)) continue;
+    if (queued.has(idx)) continue;
+    const existing = urls.get(idx);
+    if (existing) {
+      p.extendQueue([{ url: existing, chunkIdx: idx }]);
+      queued.add(idx);
+      continue;
+    }
     const pending = inflight.get(idx);
     const blob = await (pending ?? resolveChunkAudio(sess.bookId, sess.chapterIdx, idx, { generate: false })
       .then((r) => r.blob)
@@ -359,11 +382,13 @@ async function refreshAhead(): Promise<void> {
         }
         return null;
       }));
+    if (session !== sess || player !== p) return;
     inflight.delete(idx);
     if (!blob) break; // gap: wait for the queue to fill it
     const url = URL.createObjectURL(blob);
     urls.set(idx, url);
-    player.extendQueue([{ url, chunkIdx: idx }]);
+    p.extendQueue([{ url, chunkIdx: idx }]);
+    queued.add(idx);
   }
 }
 
