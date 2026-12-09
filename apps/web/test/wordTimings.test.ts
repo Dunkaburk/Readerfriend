@@ -1,6 +1,7 @@
 /**
  * Word timings store (§9.4 word level): server fetch, local cache, alignment,
- * and the quota/unconfigured behaviour that keeps it from hammering the API.
+ * the quota/unconfigured behaviour that keeps it from hammering the API, fast
+ * retries for the playing chunk, and the status the player reports.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -8,8 +9,10 @@ import type { ChunkWordTimings } from '@readerfriend/shared';
 import { db } from '../src/db/dexie';
 import {
   getAlignedWordTimings,
+  getWordTimingsStatus,
   requestWordTimings,
   resetWordTimingsForTests,
+  subscribeWordTimings,
 } from '../src/audio/wordTimings';
 import { installFetchMock, jsonResponse, restoreFetch, type FetchMock } from './fetch-mock';
 
@@ -35,6 +38,18 @@ function target(chunkIdx = 0, text = TEXT) {
   return { bookId: 'b', chapterIdx: 0, chunk: { chunkIdx, text }, audioBytes: 100 };
 }
 
+const recognitionFailed = () => jsonResponse(502, { error: 'Speech recognition failed', code: 'stt_failed' });
+
+/** Let IndexedDB (fake-indexeddb runs on setImmediate, which stays real) and fetch settle. */
+async function flush(): Promise<void> {
+  for (let i = 0; i < 30; i++) await new Promise<void>((r) => setImmediate(r));
+}
+
+/** Fake only timers and the clock: the retry schedule, not the database. */
+function useFakeClock(): void {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+}
+
 let mock: FetchMock;
 
 beforeEach(() => {
@@ -43,6 +58,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   resetWordTimingsForTests();
   restoreFetch();
 });
@@ -125,9 +141,102 @@ describe('word timings store', () => {
     await vi.waitFor(() => expect(mock.requests).toHaveLength(1));
     await new Promise((r) => setTimeout(r, 20));
     expect(getAlignedWordTimings('b', 0, 0)).toBeNull();
+    expect(getWordTimingsStatus('b', 0, 0)).toBe('unavailable');
 
     requestWordTimings([target()]);
     await new Promise((r) => setTimeout(r, 20));
     expect(mock.requests).toHaveLength(1);
+  });
+
+  it('reports a chunk as pending until its timings arrive, and tells subscribers', async () => {
+    let notified = 0;
+    subscribeWordTimings(() => notified++);
+    // Not asked about yet: its audio is still resolving.
+    expect(getWordTimingsStatus('b', 0, 0)).toBe('pending');
+
+    mock.queue.push(() => jsonResponse(200, { timings: timings() }));
+    requestWordTimings([target()]);
+    expect(getWordTimingsStatus('b', 0, 0)).toBe('pending');
+    await vi.waitFor(() => expect(getWordTimingsStatus('b', 0, 0)).toBe('ready'));
+    expect(notified).toBeGreaterThan(0);
+  });
+
+  it('retries the playing chunk after 3, 6 and 12 seconds, gives up, and asks again when requested', async () => {
+    useFakeClock();
+    mock.queue.push(recognitionFailed, recognitionFailed, recognitionFailed, recognitionFailed);
+    requestWordTimings([target()], { front: true });
+    await flush();
+    expect(mock.requests).toHaveLength(1);
+
+    // Retries 3 s, then 6 s and 12 s after each failure: at 3, 9 and 21 s.
+    let elapsed = 0;
+    const advanceTo = async (ms: number) => {
+      await vi.advanceTimersByTimeAsync(ms - elapsed);
+      elapsed = ms;
+      await flush();
+    };
+    for (const [atMs, total] of [
+      [3_000, 2],
+      [9_000, 3],
+      [21_000, 4],
+    ] as const) {
+      await advanceTo(atMs - 200);
+      expect(mock.requests).toHaveLength(total - 1);
+      await advanceTo(atMs + 200);
+      expect(mock.requests).toHaveLength(total);
+    }
+    expect(getWordTimingsStatus('b', 0, 0)).toBe('unavailable');
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    await flush();
+    expect(mock.requests).toHaveLength(4);
+
+    // The chunk starts playing again (or a seek lands on it): asked again.
+    mock.queue.push(() => jsonResponse(200, { timings: timings() }));
+    requestWordTimings([target()], { front: true });
+    await flush();
+    expect(mock.requests).toHaveLength(5);
+    expect(getWordTimingsStatus('b', 0, 0)).toBe('ready');
+  });
+
+  it('starts the playing chunk at once even while prefetch requests fill every slot', async () => {
+    const hold: Array<() => void> = [];
+    const slow = () =>
+      new Promise<Response>((resolve) => hold.push(() => resolve(jsonResponse(200, { timings: timings() }))));
+    mock.queue.push(slow, slow);
+    requestWordTimings([target(1), target(2)]);
+    await vi.waitFor(() => expect(mock.requests).toHaveLength(2));
+
+    mock.queue.push(() => jsonResponse(200, { timings: timings() }));
+    requestWordTimings([target(0)], { front: true });
+    await vi.waitFor(() => expect(getWordTimingsStatus('b', 0, 0)).toBe('ready'));
+    expect(mock.requests).toHaveLength(3);
+
+    // A prefetch request still waits for a regular slot.
+    mock.queue.push(() => jsonResponse(200, { timings: timings() }));
+    requestWordTimings([target(3)]);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(mock.requests).toHaveLength(3);
+    for (const release of hold) release();
+    await vi.waitFor(() => expect(getWordTimingsStatus('b', 0, 3)).toBe('ready'));
+  });
+
+  it('retries a backed-off prefetch request at once when its chunk starts playing', async () => {
+    useFakeClock();
+    mock.queue.push(recognitionFailed);
+    requestWordTimings([target()]);
+    await flush();
+    expect(mock.requests).toHaveLength(1);
+
+    // Prefetch work backs off for 15 seconds…
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flush();
+    expect(mock.requests).toHaveLength(1);
+
+    // …but not once the chunk is the playhead.
+    mock.queue.push(() => jsonResponse(200, { timings: timings() }));
+    requestWordTimings([target()], { front: true });
+    await flush();
+    expect(mock.requests).toHaveLength(2);
+    expect(getWordTimingsStatus('b', 0, 0)).toBe('ready');
   });
 });

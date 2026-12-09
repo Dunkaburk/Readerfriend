@@ -611,12 +611,15 @@ names still take their timing from the same slot; unmatched words are interpolat
 neighbours). The recognizer's text is never trusted, only its timing.
 
 - Requested lazily for the playhead chunk and the prefetch window, through a small client queue
-  separate from TTS generation — it never touches OpenRouter or its quotas.
+  separate from TTS generation — it never touches OpenRouter or its quotas. The playing chunk
+  jumps the queue (asked again at every chunk change) and a failed request is retried after 3,
+  6 and 12 seconds; prefetch work backs off from 15 seconds.
 - The free Workers AI allocation (10,000 neurons/day, ~240 audio minutes) is a hard cap on the
   Workers Free plan: when used up the endpoint answers 429 until 00:00 UTC and the client pauses.
   Lazy requests mean the allowance tracks listening, not bulk generation.
 - Chunks without timings (pending, over quota, offline, poor match) highlight the interpolated
-  sentence and no word — never a word that is probably wrong.
+  sentence and no word — never a word that is probably wrong. In word mode the player bar says
+  so: "Syncing words…" while they are on their way, "No word timing for this chunk" otherwise.
 - Highlight setting: chunk / sentence / word. The live highlight runs per animation frame from the
   audio element's clock, and the chunk duration comes from decoding the audio (the element's
   `duration` is a bitrate estimate for MP3s without an accurate Xing header).

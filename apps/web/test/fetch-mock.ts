@@ -9,7 +9,7 @@ export interface RecordedRequest {
 export interface FetchMock {
   requests: RecordedRequest[];
   /** Queue of canned responses; when empty, requests get a generic 200. */
-  queue: Array<(req: RecordedRequest) => Response>;
+  queue: Array<(req: RecordedRequest) => Response | Promise<Response>>;
 }
 
 let realFetch: typeof fetch | null = null;

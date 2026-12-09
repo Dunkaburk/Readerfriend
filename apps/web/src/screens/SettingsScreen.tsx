@@ -1,7 +1,8 @@
 /**
  * Settings (§6.1): narration (model/voice/speed), reading (theme, typography,
  * sentence highlighting), sync status, and storage usage with a clear-cached-
- * audio action (§15: usage display only, no automatic eviction).
+ * audio action (§15: usage display only, no automatic eviction). The build
+ * label at the bottom tells which deploy is running.
  */
 
 import { useEffect, useState } from 'react';
@@ -26,6 +27,9 @@ export function SettingsScreen() {
       <ReadingSection />
       <SyncSection />
       <StorageSection />
+      <p className="mt-10 text-xs text-muted tabular-nums">
+        Build {__BUILD_ID__} · {new Date(__BUILD_TIME__).toLocaleString()}
+      </p>
     </div>
   );
 }

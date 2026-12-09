@@ -193,6 +193,29 @@ describe('prefetch window (§9.2)', () => {
   });
 });
 
+describe('word timings at a chunk change', () => {
+  it("asks for the new playhead chunk's timings ahead of everything else", async () => {
+    cache.set('b:0:1', new Blob(['chunk1!'])); // 7 bytes
+    const on = vi.spyOn(PingPongPlayer.prototype, 'on');
+    try {
+      await useNarration.getState().start('b', 0, 'Chapter 1', chunks, 0);
+      await vi.waitFor(() =>
+        expect(requestTimings.mock.calls.some(([targets]) => targets[0].chunk.chunkIdx === 1)).toBe(true),
+      );
+      requestTimings.mockClear();
+
+      const emit = on.mock.calls.at(-1)![0];
+      emit({ type: 'chunkChange', chunkIdx: 1 });
+      expect(requestTimings).toHaveBeenCalledWith(
+        [expect.objectContaining({ chunk: expect.objectContaining({ chunkIdx: 1 }), audioBytes: 7 })],
+        { front: true },
+      );
+    } finally {
+      on.mockRestore();
+    }
+  });
+});
+
 describe('narration seek', () => {
   it('plays a cross-chunk seek once the tapped chunk finishes generating', async () => {
     await useNarration.getState().start('b', 0, 'Chapter 1', chunks, 0);

@@ -3,15 +3,21 @@
  * is active — play/pause, skip back/forward by chunk, 15-second seek, speed
  * control, chunk position — and expands to a full-screen player with cover
  * art. Shows generation progress and a spinner while the playhead chunk is
- * being generated (§9.3), plus the daily-quota warning (§9.2).
+ * being generated (§9.3), plus the daily-quota warning (§9.2). In word
+ * highlight mode it says when the chunk's word timings are still syncing
+ * (the reader shows the sentence until they arrive) or unavailable (§9.4).
  */
 
 import { useEffect, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
+import { highlightModeOf } from '@readerfriend/shared';
 import { blobStore } from '../adapters/blobStore.dexie';
 import { db } from '../db/dexie';
+import { supportsHighlightApi } from '../reader/highlight';
 import { useNarration } from '../state/narration';
+import { useSettingsStore } from '../state/settings';
 import { useGenerationStatus } from './useGenerationStatus';
+import { useWordTimingsStatus } from './useWordTimingsStatus';
 import {
   generationQueue,
   DAILY_QUOTA,
@@ -20,10 +26,37 @@ import {
 } from './generationQueue';
 
 export const SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2] as const;
+/** Timings already on the device load in tens of milliseconds; don't flash the note for that. */
+const NOTE_DELAY_MS = 600;
+
+/** `value` once it has been non-null for `ms` (null right away). */
+function useHeldFor(value: string | null, ms: number): string | null {
+  const [held, setHeld] = useState(false);
+  const on = value !== null;
+  useEffect(() => {
+    setHeld(false);
+    if (!on) return;
+    const t = setTimeout(() => setHeld(true), ms);
+    return () => clearTimeout(t);
+  }, [on, ms]);
+  return on && held ? value : null;
+}
 
 export function PlayerBar() {
   const narration = useNarration();
   const gen = useGenerationStatus();
+  const wordMode = useSettingsStore((s) => highlightModeOf(s.settings) === 'word') && supportsHighlightApi();
+  const timings = useWordTimingsStatus(narration.bookId, narration.chapterIdx, narration.chunkIdx);
+  // Only while audio plays: not while the chunk is generating, nor in the
+  // instant between pressing play and the generating state.
+  const wordsNote = useHeldFor(
+    !wordMode || !narration.playing || timings === 'ready'
+      ? null
+      : timings === 'pending'
+        ? 'Syncing words…'
+        : 'No word timing for this chunk',
+    NOTE_DELAY_MS,
+  );
   const [expanded, setExpanded] = useState(false);
   const [meta, setMeta] = useState<{ title: string; author: string | null; coverKey: string | null } | null>(null);
 
@@ -70,7 +103,7 @@ export function PlayerBar() {
 
   const chapterTitle = narration.chapterTitle ?? 'Narration';
   const chunkNum = (narration.chunkIdx ?? 0) + 1;
-  const position = `Chunk ${chunkNum} / ${narration.totalChunks}`;
+  const position = `Chunk ${chunkNum} / ${narration.totalChunks}${wordsNote ? ` · ${wordsNote}` : ''}`;
 
   const controls = (
     <PlayerControls narration={narration} big={expanded} />

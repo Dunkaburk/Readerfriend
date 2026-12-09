@@ -10,3 +10,8 @@ interface ImportMetaEnv {
 interface ImportMeta {
   readonly env: ImportMetaEnv;
 }
+
+/** Commit the build came from (`+` = uncommitted changes); see vite.config.ts. */
+declare const __BUILD_ID__: string;
+/** When the build was made, ISO 8601. */
+declare const __BUILD_TIME__: string;

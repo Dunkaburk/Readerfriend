@@ -107,6 +107,7 @@ export const useNarration = create<NarrationState>()((set, get) => ({
       order: chunks.map((c) => c.chunkIdx),
       durations,
       measuring: new Set(),
+      audioBytes: new Map(),
     };
 
     const first = startChunkIdx ?? chunks[0]?.chunkIdx;
@@ -282,6 +283,8 @@ interface Session {
   durations: Map<number, number>;
   /** Chunks whose duration is being measured right now. */
   measuring: Set<number>;
+  /** chunkIdx → size of the local audio (word timings from other bytes are stale). */
+  audioBytes: Map<number, number>;
 }
 
 let session: Session | null = null;
@@ -486,20 +489,9 @@ async function refreshAhead(): Promise<void> {
  * local chunk row so later sessions start with it (§9.4).
  */
 function noteChunkAudio(sess: Session, chunkIdx: number, blob: Blob, isPlayhead: boolean): void {
-  const chunk = sess.byIdx.get(chunkIdx);
-  if (!chunk) return;
-  requestWordTimings(
-    [
-      {
-        bookId: sess.bookId,
-        chapterIdx: sess.chapterIdx,
-        chunk,
-        audioBytes: blob.size,
-        durationMs: sess.durations.get(chunkIdx),
-      },
-    ],
-    { front: isPlayhead },
-  );
+  if (!sess.byIdx.has(chunkIdx)) return;
+  sess.audioBytes.set(chunkIdx, blob.size);
+  requestTimings(sess, chunkIdx, isPlayhead);
   if (sess.durations.has(chunkIdx) || sess.measuring.has(chunkIdx)) return;
   sess.measuring.add(chunkIdx);
   void measureAudioDurationMs(blob).then(async (ms) => {
@@ -508,6 +500,17 @@ function noteChunkAudio(sess: Session, chunkIdx: number, blob: Blob, isPlayhead:
     sess.durations.set(chunkIdx, ms);
     await db.chunks.update([sess.bookId, sess.chapterIdx, chunkIdx], { durationMs: ms }).catch(() => undefined);
   });
+}
+
+/** Ask for a chunk's word timings once its audio is known; the playhead goes first. */
+function requestTimings(sess: Session, chunkIdx: number, isPlayhead: boolean): void {
+  const chunk = sess.byIdx.get(chunkIdx);
+  const audioBytes = sess.audioBytes.get(chunkIdx);
+  if (!chunk || audioBytes === undefined) return;
+  requestWordTimings(
+    [{ bookId: sess.bookId, chapterIdx: sess.chapterIdx, chunk, audioBytes, durationMs: sess.durations.get(chunkIdx) }],
+    { front: isPlayhead },
+  );
 }
 
 /** Position of a chapter text offset within its chunk, 0–1, by characters. */
@@ -569,6 +572,9 @@ function handlePlayerEvent(ev: PlayerEvent): void {
           }
         }
       }
+      // The new playhead's timings jump the queue (and are asked for again
+      // if an earlier request gave up).
+      if (session) requestTimings(session, chunkIdx, true);
       void persistProgress();
       void refreshAhead();
       break;
