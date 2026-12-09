@@ -230,11 +230,11 @@ export class GenerationQueue {
       this.jobs.push({ bookId, chapterIdx, chunkIdx, priority });
       added++;
     }
-    // A no-op enqueue must not emit: the narrator's prefetch re-enqueues the
-    // first missing chunk ahead of the playhead on every queue event, so an
-    // emit here (dedupe → emit → refreshAhead → dedupe → …) spins an endless
-    // IDB-hot loop for as long as that chunk lacks audio — the reader
-    // becomes unresponsive while generation runs.
+    // A no-op enqueue must not emit: the narrator's prefetch runs on every
+    // queue event and may enqueue from there, so an emit here (dedupe → emit
+    // → refreshAhead → dedupe → …) could spin an endless IDB-hot loop for as
+    // long as a chunk lacks audio — the reader becomes unresponsive while
+    // generation runs.
     if (added === 0) return;
     this.refreshBulk();
     void this.persist();

@@ -53,8 +53,9 @@ vi.mock('../src/audio/generationQueue', () => {
     cancelBulk(): void {
       this.queued.clear();
     }
-    /** Test hook: the real queue emits when an in-flight job settles. */
-    __emit(): void {
+    /** Test hook: a job settles — like the real queue, it stops being tracked, then emits. */
+    __settle(b: string, c: number, i: number): void {
+      this.queued.delete(`${b}:${c}:${i}`);
       this.emit();
     }
   }
@@ -112,7 +113,7 @@ const generate = generateAndCache as ReturnType<typeof vi.fn>;
 const getCached = getCachedChunkAudio as ReturnType<typeof vi.fn>;
 const queue = generationQueue as ReturnType<typeof vi.fn> & {
   isQueued(b: string, c: number, i: number): boolean;
-  __emit(): void;
+  __settle(b: string, c: number, i: number): void;
 };
 
 const chunks = [
@@ -156,8 +157,41 @@ afterEach(() => {
 /** Settle the "generation" of one chunk the way the queue would. */
 async function settleChunk(bookId: string, chapterIdx: number, chunkIdx: number): Promise<void> {
   await generate(bookId, chapterIdx, chunkIdx);
-  queue.__emit();
+  queue.__settle(bookId, chapterIdx, chunkIdx);
 }
+
+describe('prefetch window (§9.2)', () => {
+  const five = [0, 1, 2, 3, 4].map((i) => ({
+    chunkIdx: i,
+    charStart: i * 100,
+    charEnd: i * 100 + 100,
+    text: String.fromCharCode(97 + i).repeat(100),
+  }));
+
+  it('enqueues every missing chunk in the window, not just the first, and keeps the player queue contiguous', async () => {
+    cache.set('b:0:2', new Blob(['chunk2'])); // 0 and 2 have audio; 1, 3, 4 do not
+    const extend = vi.spyOn(PingPongPlayer.prototype, 'extendQueue');
+    try {
+      await useNarration.getState().start('b', 0, 'Chapter 1', five, 0);
+      await vi.waitFor(() => expect(queue.isQueued('b', 0, 4)).toBe(true));
+      expect(queue.isQueued('b', 0, 1)).toBe(true);
+      expect(queue.isQueued('b', 0, 3)).toBe(true);
+      expect(queue.isQueued('b', 0, 2)).toBe(false); // has audio: nothing to generate…
+      // …and its word timings are requested now, well before the playhead arrives.
+      expect(requestTimings.mock.calls.some(([targets]) => targets[0].chunk.chunkIdx === 2)).toBe(true);
+      // Chunk 2 must not join the player queue across the gap at chunk 1.
+      expect(extend.mock.calls.flatMap(([items]) => items.map((t) => t.chunkIdx))).not.toContain(2);
+
+      // Once chunk 1 lands, the queue continues 1 → 2 in order.
+      await settleChunk('b', 0, 1);
+      await vi.waitFor(() =>
+        expect(extend.mock.calls.flatMap(([items]) => items.map((t) => t.chunkIdx))).toEqual([1, 2]),
+      );
+    } finally {
+      extend.mockRestore();
+    }
+  });
+});
 
 describe('narration seek', () => {
   it('plays a cross-chunk seek once the tapped chunk finishes generating', async () => {

@@ -411,8 +411,13 @@ function waitForChunk(chunkIdx: number): Promise<Blob | null> {
 /**
  * Keep the player's queue fed in order (§9.2): resolve the next chunks
  * ahead of the playhead from local/server cache, and enqueue generation for
- * the first one that has no audio yet. Processing stops at the first gap so
- * the queue stays contiguous — later refreshes fill it as chunks land.
+ * every one in the window that has no audio yet. The player queue stops at
+ * the first gap so it stays contiguous — later refreshes fill it as chunks
+ * land — but the rest of the window is still resolved and enqueued.
+ * Enqueueing only the first missing chunk made generation serial (one
+ * ~60s render per chunk), barely ahead of 2× playback; word timings, which
+ * need the audio, then landed after their chunk had started, so word mode
+ * showed the sentence fallback at the start of nearly every chunk.
  *
  * Chunks resolved earlier must be RE-QUEUED, not skipped: loadQueue resets
  * the queue to a single track on every seek (skip buttons, taps), while
@@ -429,6 +434,7 @@ async function refreshAhead(): Promise<void> {
   const pos = sess.order.indexOf(cur);
 
   const queued = new Set(p.queuedIdxs());
+  let contiguous = true; // no gap yet between the playhead and this chunk
   for (let k = 1; k <= AHEAD_CHUNKS && pos + k < sess.order.length; k++) {
     // A chapter change or restart while an await is in flight: this refresh
     // belongs to the old session — the new one must feed its own player.
@@ -437,8 +443,16 @@ async function refreshAhead(): Promise<void> {
     if (queued.has(idx)) continue;
     const existing = urls.get(idx);
     if (existing) {
-      p.extendQueue([{ url: existing, chunkIdx: idx }]);
-      queued.add(idx);
+      if (contiguous) {
+        p.extendQueue([{ url: existing, chunkIdx: idx }]);
+        queued.add(idx);
+      }
+      continue;
+    }
+    // Already queued or rendering: no audio yet, and no need to probe the
+    // caches again on every queue event.
+    if (generationQueue.isQueued(sess.bookId, sess.chapterIdx, idx)) {
+      contiguous = false;
       continue;
     }
     const pending = inflight.get(idx);
@@ -452,12 +466,17 @@ async function refreshAhead(): Promise<void> {
       }));
     if (session !== sess || player !== p) return;
     inflight.delete(idx);
-    if (!blob) break; // gap: wait for the queue to fill it
+    if (!blob) {
+      contiguous = false; // gap: the queue will fill it
+      continue;
+    }
     const url = URL.createObjectURL(blob);
     urls.set(idx, url);
     noteChunkAudio(sess, idx, blob, false);
-    p.extendQueue([{ url, chunkIdx: idx }]);
-    queued.add(idx);
+    if (contiguous) {
+      p.extendQueue([{ url, chunkIdx: idx }]);
+      queued.add(idx);
+    }
   }
 }
 
