@@ -15,6 +15,7 @@ import { useNarration } from '../state/narration';
 import { useSyncStatus, runSync, resetSyncWatermark } from '../sync/engine';
 import { dropCachedChunkAudio } from '../audio/audioStore';
 import { BackLink } from './ReaderScreen';
+import { HighlightModeControl } from '../components/HighlightModeControl';
 
 export function SettingsScreen() {
   return (
@@ -250,15 +251,7 @@ function ReadingSection() {
         onChange={(marginWidth) => update({ marginWidth })}
       />
 
-      <label className="mt-3 flex h-11 items-center gap-3 text-sm text-fg">
-        <input
-          type="checkbox"
-          checked={settings.sentenceHighlight}
-          onChange={(ev) => update({ sentenceHighlight: ev.target.checked })}
-          className="h-4 w-4 accent-[var(--accent)]"
-        />
-        Highlight the current sentence while listening
-      </label>
+      <HighlightModeControl className="mt-4" />
     </section>
   );
 }

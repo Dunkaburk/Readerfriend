@@ -81,6 +81,12 @@ export interface CreateBookRequest {
   chunks: ChunkPlan[];
 }
 
+/**
+ * What the read-along highlight follows (§9.4): the whole narrated chunk, the
+ * sentence being spoken, or the word being spoken (needs word timings).
+ */
+export type HighlightMode = 'chunk' | 'sentence' | 'word';
+
 /** Synced app settings. Stored as a JSON blob per key on the server. */
 export interface AppSettings {
   model: string | null;
@@ -91,8 +97,13 @@ export interface AppSettings {
   lineHeight: number;
   marginWidth: number;
   speed: number;
-  /** Interpolated sentence highlighting (§9.4 enhancement). */
+  /**
+   * Legacy on/off for sentence highlighting, superseded by `highlightMode`.
+   * Still written (mode !== 'chunk') so builds that predate `highlightMode`
+   * keep behaving sensibly when they read synced settings.
+   */
   sentenceHighlight: boolean;
+  highlightMode: HighlightMode;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -105,7 +116,43 @@ export const DEFAULT_SETTINGS: AppSettings = {
   marginWidth: 24,
   speed: 1,
   sentenceHighlight: true,
+  highlightMode: 'sentence',
 };
+
+/**
+ * The effective highlight mode. `sentenceHighlight` stays authoritative for
+ * on/off and `highlightMode` only refines "on" into sentence or word: builds
+ * that predate `highlightMode` still write `sentenceHighlight`, and the
+ * server fills a missing `highlightMode` from DEFAULT_SETTINGS — so a legacy
+ * "off" must win over a defaulted 'sentence'. The settings control writes
+ * both consistently.
+ */
+export function highlightModeOf(settings: Partial<AppSettings>): HighlightMode {
+  if (settings.sentenceHighlight === false) return 'chunk';
+  return settings.highlightMode === 'word' ? 'word' : 'sentence';
+}
+
+/**
+ * Word timestamps recognized from one chunk's generated audio (§9.4
+ * word-level read-along), as stored server-side. Raw recognizer output —
+ * clients align it to the chunk text themselves (`alignWords`), so alignment
+ * can improve without re-running speech recognition.
+ */
+export interface ChunkWordTimings {
+  /** Format version. */
+  v: 1;
+  /** Speech-to-text model that produced the words. */
+  model: string;
+  /** Byte size of the transcribed audio; a mismatch with local audio means stale timings. */
+  audioBytes: number | null;
+  /** [word as recognized, startMs, endMs], in audio order. */
+  words: Array<[string, number, number]>;
+  createdAt: number;
+}
+
+export interface ChunkTimingsResponse {
+  timings: ChunkWordTimings;
+}
 
 export interface LibraryResponse {
   books: Book[];

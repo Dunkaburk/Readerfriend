@@ -8,10 +8,12 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { Link, useParams } from 'react-router-dom';
+import { highlightModeOf } from '@readerfriend/shared';
 import { db, type ChapterContentRow, type StoredChunk } from '../db/dexie';
 import { api } from '../api/client';
 import { useSettingsStore } from '../state/settings';
-import { useNarration } from '../state/narration';
+import { getPlaybackClock, useNarration, type StartAt } from '../state/narration';
+import { getAlignedWordTimings } from '../audio/wordTimings';
 import { PlayerBar } from '../audio/PlayerBar';
 import { loadChapter, useReaderData } from '../reader/useReaderData';
 import {
@@ -24,8 +26,15 @@ import {
   textOf,
   type TextSegment,
 } from '../reader/offsets';
-import { clearSentenceHighlight, highlightChunk, highlightSentence } from '../reader/highlight';
-import { chunkOffsetToMs, sentenceStartForOffset, sentenceWindowAt } from '../reader/sentences';
+import {
+  clearSentenceHighlight,
+  clearWordHighlight,
+  highlightChunk,
+  highlightSentence,
+  highlightWord,
+  supportsHighlightApi,
+} from '../reader/highlight';
+import { liveHighlightAt, sentenceStartForOffset } from '../reader/sentences';
 import { dropResourceCache, resolveChapterImages } from '../reader/resources';
 import { TocDrawer } from '../reader/TocDrawer';
 import { AppearanceDrawer } from '../reader/AppearanceDrawer';
@@ -42,7 +51,14 @@ export function ReaderScreen() {
   const readerState = useReaderData(bookId, retryKey);
   const data = readerState.status === 'ready' ? readerState.data : null;
   const settings = useSettingsStore((s) => s.settings);
-  const narration = useNarration();
+  // Narrow subscriptions: the store ticks positionMs 4×/s, and subscribing to
+  // all of it re-rendered the whole reader on every tick. The live highlight
+  // reads the position itself (getPlaybackClock) instead.
+  const narrationActive = useNarration((s) => s.active);
+  const narrationBookId = useNarration((s) => s.bookId);
+  const narrationChapterIdx = useNarration((s) => s.chapterIdx);
+  const narrationChunkIdx = useNarration((s) => s.chunkIdx);
+  const narrationPlaying = useNarration((s) => s.playing);
 
   const [chapterIdx, setChapterIdx] = useState<number | null>(null);
   const [chapter, setChapter] = useState<{
@@ -65,13 +81,20 @@ export function ReaderScreen() {
   const pendingRestoreRef = useRef<{ chapterIdx: number; charOffset: number; chunkIdx: number | null } | null>(
     null,
   );
-  /** One-shot audiobook resume position from saved progress. */
-  const audioRestoreRef = useRef<number | null>(null);
+  /**
+   * One-shot audiobook resume position from saved progress. The ms belongs
+   * to one specific chunk, so it only applies when narration starts at that
+   * chunk of that chapter — applying it to whatever started first (a tapped
+   * paragraph, another chapter) began playback far from the intended spot.
+   */
+  const audioRestoreRef = useRef<{ chapterIdx: number; chunkIdx: number; ms: number } | null>(null);
   /** Time of the user's last manual scroll (auto-follow pauses briefly). */
   const lastUserScrollRef = useRef(0);
+  /** Time of our own last auto-scroll, so its scroll event is not taken for the user's. */
+  const autoScrollAtRef = useRef(0);
 
-  const narratingHere = narration.active && narration.bookId === bookId && narration.chapterIdx === chapterIdx;
-  const shownChunk = narratingHere ? narration.chunkIdx : narratedChunk;
+  const narratingHere = narrationActive && narrationBookId === bookId && narrationChapterIdx === chapterIdx;
+  const shownChunk = narratingHere ? narrationChunkIdx : narratedChunk;
 
   const chapterMeta = useMemo(
     () => data?.chapters.find((c) => c.idx === chapterIdx) ?? null,
@@ -102,7 +125,11 @@ export function ReaderScreen() {
           chunkIdx: data.initialProgress.chunkIdx,
         }
       : null;
-    audioRestoreRef.current = data.initialProgress?.audioPositionMs ?? null;
+    const saved = data.initialProgress;
+    audioRestoreRef.current =
+      saved && saved.chunkIdx !== null && saved.audioPositionMs !== null
+        ? { chapterIdx: saved.chapterIdx, chunkIdx: saved.chunkIdx, ms: saved.audioPositionMs }
+        : null;
     setActive(null);
     setNarratedChunk(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -197,7 +224,7 @@ export function ReaderScreen() {
     if (!chapter) return;
     let timer: number | undefined;
     const onScroll = () => {
-      lastUserScrollRef.current = Date.now();
+      if (Date.now() - autoScrollAtRef.current > 300) lastUserScrollRef.current = Date.now();
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         const segments = segmentsRef.current;
@@ -224,31 +251,78 @@ export function ReaderScreen() {
     return highlightChunk(root, segmentsRef.current, chunk.charStart, chunk.charEnd);
   }, [shownChunk, chapter, mappedAt]);
 
-  // Follow the narration with auto-scroll (§9.4 step 4), pausing briefly
-  // after any manual scroll so we never fight the reader.
+  /**
+   * Auto-scroll to keep narrated text visible (§9.4 step 4): only when it is
+   * fully off-screen, and never within 4s of a manual scroll — we never fight
+   * the reader.
+   */
+  const followOffset = useCallback((charOffset: number) => {
+    if (Date.now() - lastUserScrollRef.current < 4000) return;
+    if (scrollOffsetIntoViewIfNeeded(segmentsRef.current, charOffset)) autoScrollAtRef.current = Date.now();
+  }, []);
+
+  // Bring a newly narrated chunk into view.
   useEffect(() => {
     if (!narratingHere || shownChunk === null || !chapter) return;
-    if (Date.now() - lastUserScrollRef.current < 4000) return;
     const chunk = chapter.chunks.find((c) => c.chunkIdx === shownChunk);
     if (!chunk) return;
-    scrollOffsetIntoViewIfNeeded(segmentsRef.current, chunk.charStart);
-  }, [narratingHere, shownChunk, chapter]);
+    followOffset(chunk.charStart);
+  }, [narratingHere, shownChunk, chapter, followOffset]);
 
-  // Interpolated sentence highlight (§9.4 enhancement), behind the setting.
-  const sentenceOn = settings.sentenceHighlight;
+  // Live sentence/word highlight (§9.4). Runs per animation frame against
+  // the audio element's own clock (words last ~300ms; the store's 250ms tick
+  // would skip some), and repaints only when the highlighted range changes.
+  // Word mode needs the Highlight API (see reader/highlight.ts) and word
+  // timings; chunks without timings yet show the estimated sentence only.
+  const requestedMode = highlightModeOf(settings);
+  const highlightMode = requestedMode === 'word' && !supportsHighlightApi() ? 'sentence' : requestedMode;
   useEffect(() => {
     const root = contentRef.current;
-    if (!root || !chapter) return;
-    if (!sentenceOn || !narratingHere || shownChunk === null) {
+    if (!root || !chapter || !bookId || chapterIdx === null) return;
+    if (!narratingHere || highlightMode === 'chunk') {
       clearSentenceHighlight(root);
+      clearWordHighlight();
       return;
     }
-    const chunk = chapter.chunks.find((c) => c.chunkIdx === shownChunk);
-    if (!chunk) return;
-    const win = sentenceWindowAt(chunk, narration.positionMs, narration.durationMs);
-    if (!win) return;
-    highlightSentence(root, segmentsRef.current, win.start, win.end);
-  }, [sentenceOn, narratingHere, shownChunk, chapter, narration.positionMs, narration.durationMs, mappedAt]);
+    const byIdx = new Map(chapter.chunks.map((c) => [c.chunkIdx, c]));
+    let sentenceKey = '';
+    let wordKey = '';
+    let raf = 0;
+    const tick = () => {
+      raf = requestAnimationFrame(tick);
+      const clock = getPlaybackClock();
+      const chunk = clock ? byIdx.get(clock.chunkIdx) : undefined;
+      if (!clock || !chunk) return;
+      const timings = getAlignedWordTimings(bookId, chapterIdx, chunk.chunkIdx);
+      const target = liveHighlightAt(chunk, clock.positionMs, clock.durationMs, timings?.words ?? null);
+      const segments = segmentsRef.current;
+
+      const nextSentence = target.sentence ? `${target.sentence.start}:${target.sentence.end}` : '';
+      if (nextSentence !== sentenceKey) {
+        sentenceKey = nextSentence;
+        if (target.sentence) highlightSentence(root, segments, target.sentence.start, target.sentence.end);
+        else clearSentenceHighlight(root);
+        if (target.sentence && highlightMode === 'sentence') followOffset(target.sentence.start);
+      }
+      const word = highlightMode === 'word' ? target.word : null;
+      const nextWord = word ? `${word.start}:${word.end}` : '';
+      if (nextWord !== wordKey) {
+        wordKey = nextWord;
+        if (word) {
+          highlightWord(segments, word.start, word.end);
+          followOffset(word.start);
+        } else {
+          clearWordHighlight();
+        }
+      }
+    };
+    tick();
+    return () => {
+      cancelAnimationFrame(raf);
+      clearSentenceHighlight(root);
+      clearWordHighlight();
+    };
+  }, [highlightMode, narratingHere, chapter, chapterIdx, bookId, mappedAt, followOffset]);
 
   // Stop narration when leaving the chapter or the book (predictable: one
   // chapter narrates at a time).
@@ -305,6 +379,7 @@ export function ReaderScreen() {
 
   const goToChapter = useCallback((idx: number) => {
     useNarration.getState().stop(); // one chapter narrates at a time
+    audioRestoreRef.current = null; // the saved position belongs to the chapter we left
     setTocOpen(false);
     setChapter(null);
     setActive(null);
@@ -313,11 +388,16 @@ export function ReaderScreen() {
   }, []);
 
   const startNarration = useCallback(
-    (startChunkIdx: number | null, explicitStartMs?: number) => {
+    (startChunkIdx: number | null, explicitStart?: StartAt) => {
       if (!bookId || !chapter || chapterIdx === null) return;
       const chunk = startChunkIdx ?? active?.chunkIdx ?? chapter.chunks[0]?.chunkIdx ?? 0;
-      const startMs = explicitStartMs ?? audioRestoreRef.current ?? undefined;
+      // The saved resume position applies only to the chunk it was saved
+      // for, and only once — after that the user has moved on.
+      const restore = audioRestoreRef.current;
       audioRestoreRef.current = null;
+      const startAt =
+        explicitStart ??
+        (restore && restore.chapterIdx === chapterIdx && restore.chunkIdx === chunk ? restore.ms : undefined);
       void useNarration
         .getState()
         .start(
@@ -326,7 +406,7 @@ export function ReaderScreen() {
           chapterMeta?.title ?? `Chapter ${chapterIdx + 1}`,
           chapter.chunks,
           chunk,
-          startMs,
+          startAt,
         );
     },
     [bookId, chapter, chapterIdx, active, chapterMeta],
@@ -369,31 +449,17 @@ export function ReaderScreen() {
       setActive({ offset, chunkIdx: idx });
       setNarratedChunk(idx);
       if (idx === null) return;
+      // Sentence-level tap-to-play (§9.4): from the start of the tapped
+      // sentence. Narration resolves the position against the tapped chunk
+      // itself — its word timings, else its real duration once known — never
+      // a duration guessed from another chunk.
+      const chunk = chapter.chunks.find((c) => c.chunkIdx === idx);
+      const sentStart = chunk ? sentenceStartForOffset(chunk, offset) : null;
       if (n.active && n.bookId === bookId && n.chapterIdx === chapterIdx) {
-        // Sentence-level seek (§9.4): to the start of the tapped sentence.
-        // The tapped chunk's duration is unknown until its audio loads, so
-        // scale the playing chunk's measured duration by the two chunks'
-        // character counts (same constant-rate approximation as the
-        // highlight). Using the playing chunk's duration directly assumed
-        // every chunk lasts as long as the current one — taps into shorter
-        // chunks overshot into the chunk's tail (or the next one).
-        const chunk = chapter.chunks.find((c) => c.chunkIdx === idx);
-        const playing =
-          n.chunkIdx !== null ? chapter.chunks.find((c) => c.chunkIdx === n.chunkIdx) : undefined;
-        const playingChars = playing ? playing.charEnd - playing.charStart : 0;
-        const chunkChars = chunk ? chunk.charEnd - chunk.charStart : 0;
-        const estDurationMs =
-          playingChars > 0 && chunkChars > 0
-            ? Math.round((n.durationMs * chunkChars) / playingChars)
-            : 0;
-        if (chunk) {
-          const sentStart = sentenceStartForOffset(chunk, offset);
-          n.seekToChunkPosition(idx, chunkOffsetToMs(chunk, sentStart, estDurationMs));
-        } else {
-          n.seekToChunk(idx);
-        }
+        if (sentStart !== null) n.seekToChunkOffset(idx, sentStart);
+        else n.seekToChunk(idx);
       } else {
-        startNarration(idx);
+        startNarration(idx, sentStart !== null ? { offset: sentStart } : undefined);
       }
     },
     [chapter, bookId, chapterIdx, startNarration],
@@ -536,9 +602,9 @@ export function ReaderScreen() {
             onClick={onAudiobook}
             disabled={!chapter || chapter.chunks.length === 0}
             className="flex h-11 items-center rounded-full bg-accent px-4 text-sm font-medium text-white disabled:opacity-50"
-            title={narratingHere && narration.playing ? 'Pause narration' : 'Start narration'}
+            title={narratingHere && narrationPlaying ? 'Pause narration' : 'Start narration'}
           >
-            {narratingHere && narration.playing ? '⏸ Audiobook' : '▶ Audiobook'}
+            {narratingHere && narrationPlaying ? '⏸ Audiobook' : '▶ Audiobook'}
           </button>
           <button
             type="button"

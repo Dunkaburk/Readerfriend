@@ -50,7 +50,10 @@ pnpm dlx wrangler r2 bucket create readerfriend-media
 Put the returned `database_id` into `workers/api/wrangler.toml`
 (`[[d1_databases]] database_id = "..."`). The R2 bucket name is already wired.
 
-### 2. Apply the D1 migration
+### 2. Apply the D1 migrations
+
+Run this again whenever a new file appears in `workers/api/migrations/` (e.g.
+`0002_word_timings.sql`); already-applied migrations are skipped.
 
 ```sh
 pnpm dlx wrangler d1 migrations apply readerfriend --remote
@@ -62,7 +65,17 @@ pnpm dlx wrangler d1 migrations apply readerfriend --local   # for `wrangler dev
 ```sh
 pnpm dlx wrangler secret put APP_TOKEN            # openssl rand -hex 32
 pnpm dlx wrangler secret put OPENROUTER_API_KEY   # sk-or-... from openrouter.ai
+
+# Optional — word-by-word highlighting (Workers AI speech-to-text):
+pnpm dlx wrangler secret put CF_ACCOUNT_ID        # dashboard → Workers & Pages → Account ID
+pnpm dlx wrangler secret put CF_AI_TOKEN          # API token with Account → Workers AI → Read + Edit
 ```
+
+Without `CF_ACCOUNT_ID`/`CF_AI_TOKEN` everything works except word
+highlighting (the reader falls back to sentence highlighting). Word timings use
+Workers AI's free daily allowance (10,000 neurons ≈ 240 audio minutes); on the
+Workers Free plan that is a hard cap, not a bill — once used up, timings pause
+until 00:00 UTC.
 
 The token is the only credential the app asks for; generate it once, then paste
 it into the app's Settings on each device (or build it in via `VITE_APP_TOKEN`,
@@ -75,6 +88,8 @@ For local development, copy the same values into `workers/api/.dev.vars`
 ```toml
 APP_TOKEN = "dev-token-..."
 OPENROUTER_API_KEY = "sk-or-..."
+CF_ACCOUNT_ID = "..."     # optional, word timings
+CF_AI_TOKEN = "..."       # optional, word timings
 ```
 
 ### 4. Run
@@ -138,9 +153,12 @@ swap logic, audio resolution, and the sync engine's merge rules.
 - While playing, it prefetches ≥ 5 chunks (~10 min of audio) ahead of the
   playhead. "Generate whole chapter / whole book" actions (expanded player)
   exist for offline trips, with a time warning.
-- Read-along highlighting maps chunk offsets onto the DOM; interpolated
-  sentence highlighting (constant-rate approximation, §9.4) is behind a
-  setting. Tap any paragraph to play from there.
+- Read-along highlighting maps chunk offsets onto the DOM. The highlight
+  setting picks passage, sentence or word. Word timings come from a one-off
+  speech-to-text pass over each chunk's audio (Workers AI Whisper, stored in
+  D1, aligned to the text on the client — §9.4), requested lazily near the
+  playhead; chunks without timings show the estimated sentence. Tap any
+  sentence to play from there.
 - Audio caches in IndexedDB per chunk as you listen; Settings → Storage shows
   usage and can clear it.
 

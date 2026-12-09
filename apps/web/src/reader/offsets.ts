@@ -136,13 +136,15 @@ export function scrollToOffset(segments: TextSegment[], charOffset: number, topI
 
 /**
  * §9.4 step 4: bring the narrated text into view, but only when it is fully
- * off-screen — never fight the user's own scrolling.
+ * off-screen — never fight the user's own scrolling. Returns whether it
+ * scrolled, so the caller can tell its own scroll events from the user's.
  */
-export function scrollOffsetIntoViewIfNeeded(segments: TextSegment[], charOffset: number, inset = 96): void {
+export function scrollOffsetIntoViewIfNeeded(segments: TextSegment[], charOffset: number, inset = 96): boolean {
   const rect = rectForPoint(pointForOffset(segments, charOffset));
-  if (!rect) return;
-  if (rect.top >= 0 && rect.bottom <= window.innerHeight) return;
+  if (!rect) return false;
+  if (rect.top >= 0 && rect.bottom <= window.innerHeight) return false;
   window.scrollTo({ top: Math.max(0, rect.top + window.scrollY - inset) });
+  return true;
 }
 
 /**

@@ -93,6 +93,21 @@ body {
 :root[data-theme='dark'] ::highlight(rf-sentence) {
   background-color: rgb(209 160 95 / 0.4);
 }
+/* The word being spoken (word mode): the strongest tint plus an underline,
+   so it reads as distinct from the sentence tint it sits inside. */
+::highlight(rf-word) {
+  background-color: rgb(154 107 47 / 0.62);
+  text-decoration: underline 2px rgb(122 80 30);
+  text-underline-offset: 3px;
+}
+:root[data-theme='sepia'] ::highlight(rf-word) {
+  background-color: rgb(154 107 47 / 0.66);
+  text-decoration: underline 2px rgb(110 72 26);
+}
+:root[data-theme='dark'] ::highlight(rf-word) {
+  background-color: rgb(209 160 95 / 0.62);
+  text-decoration: underline 2px rgb(232 196 140);
+}
 
 /* Fallback mechanism when the Custom Highlight API is unavailable (plain
    spans, where var() resolves normally). */

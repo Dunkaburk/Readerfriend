@@ -1,8 +1,10 @@
 /**
  * Read-along highlighting (§9.4 step 3). Prefers the CSS Custom Highlight
  * API (no DOM mutation, cheap to move); falls back to injected <span>
- * wrappers. Two layers: the narrated chunk (soft tint) and, when the
- * interpolated-sentence setting is on, the sentence within it (stronger).
+ * wrappers. Three layers: the narrated chunk (soft tint), the sentence being
+ * spoken (stronger), and the word being spoken (strongest, Highlight API
+ * only — re-wrapping DOM several times a second is too costly, so word mode
+ * degrades to sentence mode without it).
  */
 
 import { domRangesFor } from './offsets';
@@ -10,6 +12,7 @@ import type { NodeRange, TextSegment } from '@readerfriend/shared';
 
 export const HIGHLIGHT_NAME = 'rf-chunk';
 export const SENTENCE_HIGHLIGHT_NAME = 'rf-sentence';
+export const WORD_HIGHLIGHT_NAME = 'rf-word';
 
 interface HighlightRegistryLike {
   set(name: string, highlight: unknown): unknown;
@@ -20,7 +23,7 @@ interface HighlightRegistryLike {
 
 let supportsApi: boolean | null = null;
 
-function supportsHighlightApi(): boolean {
+export function supportsHighlightApi(): boolean {
   if (supportsApi === null) {
     const css = CSS as unknown as { highlights?: HighlightRegistryLike };
     const ctor = (globalThis as unknown as { Highlight?: new (...ranges: Range[]) => unknown }).Highlight;
@@ -102,6 +105,23 @@ export function highlightChunk(root: Node, segments: TextSegment[], start: numbe
 export function highlightSentence(root: Node, segments: TextSegment[], start: number, end: number): void {
   clearSentenceHighlight(root);
   paintNamed(SENTENCE_HIGHLIGHT_NAME, root, segments, start, end, 'data-rf-hl-sent');
+}
+
+/** Highlight the word being spoken. No-op without the Highlight API (see header). */
+export function highlightWord(segments: TextSegment[], start: number, end: number): void {
+  if (!supportsHighlightApi()) return;
+  const registry = (CSS as unknown as { highlights: HighlightRegistryLike }).highlights;
+  registry.delete(WORD_HIGHLIGHT_NAME);
+  const ranges = rangesFor(domRangesFor(segments, start, end));
+  if (ranges.length === 0) return;
+  const ctor = (globalThis as unknown as { Highlight: new (...ranges: Range[]) => unknown }).Highlight;
+  registry.set(WORD_HIGHLIGHT_NAME, new ctor(...ranges));
+}
+
+/** Remove the current word highlight. */
+export function clearWordHighlight(): void {
+  if (!supportsHighlightApi()) return;
+  (CSS as unknown as { highlights: HighlightRegistryLike }).highlights.delete(WORD_HIGHLIGHT_NAME);
 }
 
 /** Remove the current chunk highlight, whichever mechanism painted it. */

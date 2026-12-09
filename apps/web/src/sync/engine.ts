@@ -55,12 +55,13 @@ async function applyServerDelete(bookId: string): Promise<void> {
   for (const key of await blobStore.list(r2Keys.bookPrefix(bookId))) {
     await blobStore.delete(key);
   }
-  await db.transaction('rw', db.books, db.chapters, db.chapterContent, db.chunks, db.progress, async () => {
+  await db.transaction('rw', [db.books, db.chapters, db.chapterContent, db.chunks, db.progress, db.wordTimings], async () => {
     await db.books.delete(bookId);
     await db.chapters.where('bookId').equals(bookId).delete();
     await db.chapterContent.where('bookId').equals(bookId).delete();
     await db.chunks.where('bookId').equals(bookId).delete();
     await db.progress.delete(bookId);
+    await db.wordTimings.where('bookId').equals(bookId).delete();
   });
   // Pending uploads are moot once another device deleted the book.
   const entries = await db.outbox.where('bookId').equals(bookId).toArray();

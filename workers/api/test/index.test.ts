@@ -78,11 +78,20 @@ async function until(cond: () => Promise<boolean>, what: string): Promise<void> 
 
 let openRouterCalls = 0;
 let openRouterHandler: ((req: Request) => Response) | null = null;
+/** Workers AI (speech-to-text) calls, with the audio bytes each one carried. */
+let aiCalls: Array<{ url: string; auth: string | null; bytes: Uint8Array }> = [];
+let aiHandler: (() => Response) | null = null;
 const realFetch = globalThis.fetch;
 
 beforeAll(() => {
   globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const req = input instanceof Request ? input : new Request(input, init);
+    if (req.url.startsWith('https://api.cloudflare.com/')) {
+      return req.arrayBuffer().then((buf) => {
+        aiCalls.push({ url: req.url, auth: req.headers.get('Authorization'), bytes: new Uint8Array(buf) });
+        return aiHandler ? aiHandler() : new Response('no Workers AI mock for this test', { status: 599 });
+      });
+    }
     if (req.url.startsWith('https://openrouter.ai/')) {
       openRouterCalls++;
       return Promise.resolve(
@@ -102,6 +111,8 @@ afterAll(() => {
 afterEach(() => {
   openRouterHandler = null;
   openRouterCalls = 0;
+  aiHandler = null;
+  aiCalls = [];
 });
 
 function assertNoOpenRouterCalls(): void {
@@ -516,5 +527,170 @@ describe('TTS audio endpoint', () => {
     });
     expect(res.status).toBe(400);
     assertNoOpenRouterCalls();
+  });
+});
+
+describe('word timings endpoint', () => {
+  const AUDIO = new Uint8Array([0xff, 0xf3, 0x40, 0xc4, 0x01, 0x02, 0x03, 0x04, 0x05]);
+  const TIMINGS_URL = `${API}/api/books/${BOOK_ID}/chapters/0/chunks/0/timings`;
+  const AUDIO_KEY = `books/${BOOK_ID}/audio/0/0.mp3`;
+
+  /** A book whose chunk 0/0 already has generated audio in R2. */
+  async function seedWithAudio(): Promise<void> {
+    await seedBook();
+    await env.BUCKET.put(AUDIO_KEY, AUDIO, { httpMetadata: { contentType: 'audio/mpeg' } });
+    await env.DB.prepare(
+      'UPDATE chunks SET audio_key = ?, bytes = ? WHERE book_id = ? AND chapter_idx = 0 AND chunk_idx = 0',
+    )
+      .bind(AUDIO_KEY, AUDIO.length, BOOK_ID)
+      .run();
+  }
+
+  async function storedTimings(): Promise<string | null> {
+    const row = await env.DB.prepare(
+      'SELECT word_timings FROM chunks WHERE book_id = ? AND chapter_idx = 0 AND chunk_idx = 0',
+    )
+      .bind(BOOK_ID)
+      .first<{ word_timings: string | null }>();
+    return row?.word_timings ?? null;
+  }
+
+  function mockWhisper(status: number, body: unknown): void {
+    aiHandler = () =>
+      new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+  }
+
+  it('409s while the chunk has no audio and 404s for unknown chunks', async () => {
+    await seedBook();
+    const noAudio = await SELF.fetch(TIMINGS_URL, { method: 'POST', headers: authHeaders });
+    expect(noAudio.status).toBe(409);
+    expect(((await noAudio.json()) as { code: string }).code).toBe('no_audio');
+
+    const unknown = await SELF.fetch(`${API}/api/books/${BOOK_ID}/chapters/7/chunks/7/timings`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    expect(unknown.status).toBe(404);
+    expect(aiCalls).toHaveLength(0);
+  });
+
+  it('streams the stored audio to Whisper once, stores the words, then serves the cache', async () => {
+    await seedWithAudio();
+    mockWhisper(200, {
+      success: true,
+      errors: [],
+      result: {
+        text: 'First chunk of text.',
+        word_count: 4,
+        words: [
+          { word: ' First', start: 0, end: 0.42 },
+          { word: ' chunk', start: 0.5, end: 0.9 },
+          { word: ' of', start: 0.95, end: 1.05 },
+          { word: ' text.', start: 1.1, end: 1.6 },
+          { word: '   ', start: 1.6, end: 1.7 },
+        ],
+      },
+    });
+
+    const first = await SELF.fetch(TIMINGS_URL, { method: 'POST', headers: authHeaders });
+    expect(first.status).toBe(200);
+    expect(first.headers.get('X-Cache')).toBe('miss');
+    const { timings } = (await first.json()) as { timings: import('@readerfriend/shared').ChunkWordTimings };
+    expect(timings.v).toBe(1);
+    expect(timings.model).toBe('@cf/openai/whisper');
+    expect(timings.audioBytes).toBe(AUDIO.length);
+    expect(timings.words).toEqual([
+      ['First', 0, 420],
+      ['chunk', 500, 900],
+      ['of', 950, 1050],
+      ['text.', 1100, 1600],
+    ]);
+
+    expect(aiCalls).toHaveLength(1);
+    expect(aiCalls[0]!.url).toBe('https://api.cloudflare.com/client/v4/accounts/test-account/ai/run/@cf/openai/whisper');
+    expect(aiCalls[0]!.auth).toBe('Bearer test-ai-token');
+    expect(aiCalls[0]!.bytes).toEqual(AUDIO);
+    expect(await storedTimings()).not.toBeNull();
+
+    const second = await SELF.fetch(TIMINGS_URL, { method: 'POST', headers: authHeaders });
+    expect(second.status).toBe(200);
+    expect(second.headers.get('X-Cache')).toBe('hit');
+    expect(((await second.json()) as { timings: unknown }).timings).toEqual(timings);
+    expect(aiCalls).toHaveLength(1);
+  });
+
+  it('maps the used-up daily allowance to 429 with Retry-After and a code', async () => {
+    await seedWithAudio();
+    mockWhisper(429, {
+      success: false,
+      errors: [{ code: 3036, message: 'You have used up your daily free allocation of 10,000 neurons' }],
+    });
+    const res = await SELF.fetch(TIMINGS_URL, { method: 'POST', headers: authHeaders });
+    expect(res.status).toBe(429);
+    expect(((await res.json()) as { code: string }).code).toBe('stt_quota');
+    const retryAfter = Number(res.headers.get('Retry-After'));
+    expect(retryAfter).toBeGreaterThan(0);
+    expect(retryAfter).toBeLessThanOrEqual(86_400);
+    expect(await storedTimings()).toBeNull();
+  });
+
+  it('maps a capacity limit to a retryable 503', async () => {
+    await seedWithAudio();
+    mockWhisper(429, { success: false, errors: [{ code: 3040, message: 'Capacity temporarily exceeded' }] });
+    const res = await SELF.fetch(TIMINGS_URL, { method: 'POST', headers: authHeaders });
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { code: string }).code).toBe('stt_busy');
+    expect(res.headers.get('Retry-After')).toBe('30');
+  });
+
+  it('maps rejected credentials to 502 without leaking the token', async () => {
+    await seedWithAudio();
+    mockWhisper(401, { success: false, errors: [{ code: 10000, message: 'Authentication error' }] });
+    const res = await SELF.fetch(TIMINGS_URL, { method: 'POST', headers: authHeaders });
+    expect(res.status).toBe(502);
+    const body = (await res.json()) as { error: string; code: string };
+    expect(body.code).toBe('stt_failed');
+    expect(body.error).not.toContain('test-ai-token');
+  });
+
+  it('clears stored timings when the chunk audio is regenerated', async () => {
+    await seedBook();
+    await SELF.fetch(`${API}/api/settings`, {
+      method: 'PUT',
+      headers: jsonHeaders,
+      body: JSON.stringify({ model: 'test/tts:free', voice: 'narrator' }),
+    });
+    // Timings from an earlier render whose audio is gone from R2.
+    await env.DB.prepare(
+      "UPDATE chunks SET audio_key = ?, word_timings = '{\"v\":1}' WHERE book_id = ? AND chapter_idx = 0 AND chunk_idx = 0",
+    )
+      .bind(AUDIO_KEY, BOOK_ID)
+      .run();
+    mockSpeech(200, AUDIO, { 'Content-Length': String(AUDIO.length) });
+
+    const gen = await SELF.fetch(`${API}/api/books/${BOOK_ID}/chapters/0/chunks/0/audio`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: '{}',
+    });
+    await gen.arrayBuffer();
+    await until(async () => (await storedTimings()) === null, 'timings reset');
+  });
+});
+
+describe('transcribeWords (unit)', () => {
+  it('refuses to run without credentials', async () => {
+    const { transcribeWords, SttError } = await import('../src/stt');
+    const err = await transcribeWords({ CF_ACCOUNT_ID: 'acct' }, new ArrayBuffer(4)).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SttError);
+    expect((err as InstanceType<typeof SttError>).status).toBe(503);
+    expect((err as InstanceType<typeof SttError>).code).toBe('stt_unconfigured');
+    expect(aiCalls).toHaveLength(0);
+  });
+
+  it('counts seconds to the next UTC midnight', async () => {
+    const { secondsUntilUtcMidnight } = await import('../src/stt');
+    expect(secondsUntilUtcMidnight(Date.UTC(2026, 11, 9, 23, 59, 0))).toBe(60);
+    expect(secondsUntilUtcMidnight(Date.UTC(2026, 11, 31, 0, 0, 0))).toBe(86_400);
   });
 });

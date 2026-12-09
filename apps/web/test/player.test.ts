@@ -279,4 +279,42 @@ describe('PingPongPlayer', () => {
     fireA('ended');
     expect(events).toEqual([]);
   });
+
+  it('seekFraction seeks immediately when the duration is known', () => {
+    const { player, a } = makePlayerWithQueue();
+    player.loadQueue([{ url: 'u1', chunkIdx: 0 }], 0);
+    a.duration = 40;
+    player.seekFraction(0.25);
+    expect(a.currentTime).toBe(10);
+  });
+
+  it('seekFraction waits for metadata instead of guessing a duration', () => {
+    const { player, a, fireA } = makePlayerWithQueue();
+    player.loadQueue([{ url: 'u1', chunkIdx: 0 }], 0);
+    a.duration = Number.NaN; // freshly loaded: metadata not in yet
+    player.seekFraction(0.5);
+    expect(a.currentTime).toBe(0);
+    a.duration = 120;
+    fireA('loadedmetadata');
+    expect(a.currentTime).toBe(60);
+  });
+
+  it('a later seek or load supersedes a waiting fraction seek', () => {
+    const { player, a, fireA } = makePlayerWithQueue();
+    player.loadQueue([{ url: 'u1', chunkIdx: 0 }], 0);
+    a.duration = Number.NaN;
+    player.seekFraction(0.5);
+    player.seek(2_000);
+    a.duration = 120;
+    fireA('loadedmetadata');
+    expect(a.currentTime).toBe(2);
+
+    a.duration = Number.NaN;
+    player.seekFraction(0.5);
+    player.loadQueue([{ url: 'u2', chunkIdx: 1 }], 0);
+    a.currentTime = 0;
+    a.duration = 120;
+    fireA('loadedmetadata');
+    expect(a.currentTime).toBe(0);
+  });
 });

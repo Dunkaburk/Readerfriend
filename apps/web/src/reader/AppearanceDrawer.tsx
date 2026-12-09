@@ -7,6 +7,7 @@
 
 import { Link } from 'react-router-dom';
 import { useSettingsStore } from '../state/settings';
+import { HighlightModeControl } from '../components/HighlightModeControl';
 
 interface AppearanceDrawerProps {
   open: boolean;
@@ -90,15 +91,7 @@ export function AppearanceDrawer({ open, onClose }: AppearanceDrawerProps) {
             value={settings.marginWidth}
             onChange={(marginWidth) => update({ marginWidth })}
           />
-          <label className="mt-4 flex min-h-11 items-center gap-3 text-sm text-fg">
-            <input
-              type="checkbox"
-              checked={settings.sentenceHighlight}
-              onChange={(ev) => update({ sentenceHighlight: ev.target.checked })}
-              className="h-4 w-4 accent-[var(--accent)]"
-            />
-            Highlight the current sentence while listening
-          </label>
+          <HighlightModeControl className="mt-4" />
         </div>
 
         <div className="shrink-0 border-t border-black/10 px-4 py-3 dark:border-white/10">

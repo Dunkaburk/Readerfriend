@@ -14,6 +14,8 @@ export default defineConfig(async () => {
             TEST_MIGRATIONS: migrations,
             APP_TOKEN: 'test-token-0123456789abcdef',
             OPENROUTER_API_KEY: 'test-openrouter-key',
+            CF_ACCOUNT_ID: 'test-account',
+            CF_AI_TOKEN: 'test-ai-token',
           },
         },
       }),

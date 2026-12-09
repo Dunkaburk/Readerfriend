@@ -40,7 +40,8 @@ paid service is genuinely necessary, stop and say so rather than adding it.
 - Publishing to the Play Store or any app store.
 - Supporting more than one user.
 - PDF, MOBI, AZW, or DRM-protected books.
-- Word-level audio/text alignment (see §9.4 — we do a cheaper approximation).
+- Running our own forced-alignment model. Word-level timing comes from a hosted speech-to-text
+  pass over the generated audio instead (§9.4).
 - Real-time streaming TTS. Generation is a background job, not a live stream.
 - Server-side EPUB rendering.
 
@@ -182,6 +183,8 @@ CREATE TABLE chunks (
   duration_ms INTEGER,
   bytes       INTEGER,
   created_at  INTEGER,
+  word_timings TEXT,                        -- JSON ChunkWordTimings (§9.4); NULL until requested,
+                                            -- reset whenever the audio is (re)written. Migration 0002.
   PRIMARY KEY (book_id, chapter_idx, chunk_idx)
 );
 
@@ -299,6 +302,15 @@ POST   /api/books/:id/chapters/:chapterIdx/chunks/:chunkIdx/audio
 GET    /api/books/:id/chapters/:chapterIdx/chunks/:chunkIdx/audio
          Fetch already-generated audio only. 404 if not yet generated.
          Never calls OpenRouter. Used by a second device to pull audio the first device made.
+
+POST   /api/books/:id/chapters/:chapterIdx/chunks/:chunkIdx/timings
+         Word timings for the chunk's generated audio (§9.4). Get-or-create: returns the stored
+         timings when present; otherwise streams the R2 audio to Workers AI speech-to-text,
+         stores the recognized words in chunks.word_timings, and returns them.
+         → 200 { timings: ChunkWordTimings }   (X-Cache: hit | miss)
+         → 409 { code: "no_audio" } while the chunk has no audio in R2 yet
+         → 429 { code: "stt_quota" } with Retry-After when the free daily allowance is used up
+         → 503 { code: "stt_busy" } (retryable) or { code: "stt_unconfigured" } (no credentials)
 
 PUT    /api/progress/:bookId
          Body: Progress (without updated_at)
@@ -589,6 +601,26 @@ chunk boundary. It looks convincing and costs nothing.
 Ship the baseline first. Put the interpolation behind a setting so it can be turned off if it feels
 wrong.
 
+**Word-level timings.** Accurate word-by-word highlighting needs real timings, so each chunk's
+generated audio is run once through speech-to-text with word timestamps (Workers AI
+`@cf/openai/whisper`, via its REST endpoint so the R2 object streams straight through — the
+`AI` binding would need the audio as a JSON byte array, far beyond the 10ms CPU budget). The
+Worker stores the raw recognized words; the client aligns them to the chunk's known text
+(`packages/shared/src/alignment.ts`: Needleman–Wunsch over normalized word tokens, so misheard
+names still take their timing from the same slot; unmatched words are interpolated between
+neighbours). The recognizer's text is never trusted, only its timing.
+
+- Requested lazily for the playhead chunk and the prefetch window, through a small client queue
+  separate from TTS generation — it never touches OpenRouter or its quotas.
+- The free Workers AI allocation (10,000 neurons/day, ~240 audio minutes) is a hard cap on the
+  Workers Free plan: when used up the endpoint answers 429 until 00:00 UTC and the client pauses.
+  Lazy requests mean the allowance tracks listening, not bulk generation.
+- Chunks without timings (pending, over quota, offline, poor match) highlight the interpolated
+  sentence and no word — never a word that is probably wrong.
+- Highlight setting: chunk / sentence / word. The live highlight runs per animation frame from the
+  audio element's clock, and the chunk duration comes from decoding the audio (the element's
+  `duration` is a bitrate estimate for MP3s without an accurate Xing header).
+
 **Tap-to-play.** Tapping any paragraph should start audio from the chunk containing it. This falls
 out of the same offset mapping and is the feature that makes read-along feel good — do not skip it.
 
@@ -695,6 +727,8 @@ bucket_name = "readerfriend-media"
 Secrets, set with `wrangler secret put`:
 - `OPENROUTER_API_KEY`
 - `APP_TOKEN` — the shared bearer token
+- `CF_ACCOUNT_ID`, `CF_AI_TOKEN` — Cloudflare account id and an API token with Workers AI
+  permission, for word timings (§9.4). Optional: without them word highlighting is unavailable.
 
 Client env (`apps/web/.env`):
 - `VITE_API_BASE` — Worker URL

@@ -7,6 +7,7 @@
 import type {
   AppSettings,
   ChunkListResponse,
+  ChunkTimingsResponse,
   CreateBookRequest,
   LibraryResponse,
   ModelsResponse,
@@ -19,6 +20,8 @@ export class ApiError extends Error {
     message: string,
     readonly status: number,
     readonly retryAfterMs: number | null = null,
+    /** Machine-readable reason from the Worker, when it sends one. */
+    readonly code: string | null = null,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -45,15 +48,17 @@ async function request(path: string, init?: RequestInit): Promise<Response> {
 /** Read an error response into an ApiError without leaking anything. */
 export async function toApiError(res: Response): Promise<ApiError> {
   let detail = '';
+  let code: string | null = null;
   try {
-    const body = (await res.json()) as { error?: string };
+    const body = (await res.json()) as { error?: string; code?: unknown };
     if (body.error) detail = body.error;
+    if (typeof body.code === 'string') code = body.code;
   } catch {
     // Non-JSON body — fall back to the status line.
   }
   const retryAfter = res.headers.get('Retry-After');
   const retryAfterMs = retryAfter !== null && Number.isFinite(Number(retryAfter)) ? Number(retryAfter) * 1000 : null;
-  return new ApiError(detail || `Request failed (${res.status})`, res.status, retryAfterMs);
+  return new ApiError(detail || `Request failed (${res.status})`, res.status, retryAfterMs, code);
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -146,6 +151,14 @@ export const api = {
 
   getCachedAudio(bookId: string, chapterIdx: number, chunkIdx: number): Promise<Response> {
     return request(`/api/books/${bookId}/chapters/${chapterIdx}/chunks/${chunkIdx}/audio`);
+  },
+
+  /** Get-or-create the word timings for a chunk's generated audio (§9.4). */
+  getChunkTimings(bookId: string, chapterIdx: number, chunkIdx: number): Promise<ChunkTimingsResponse> {
+    return requestJson(`/api/books/${bookId}/chapters/${chapterIdx}/chunks/${chunkIdx}/timings`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(GENERATE_TIMEOUT_MS),
+    });
   },
 
   putProgress(

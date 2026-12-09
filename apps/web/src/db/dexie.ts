@@ -7,7 +7,7 @@
  */
 
 import Dexie, { type EntityTable, type Table } from 'dexie';
-import type { Book, ChapterMeta, ChunkPlan, Progress } from '@readerfriend/shared';
+import type { Book, ChapterMeta, ChunkPlan, ChunkWordTimings, Progress } from '@readerfriend/shared';
 
 /** One entry in the offline upload queue (§6.2 step 5–6 retry). */
 export type OutboxKind = 'createBook' | 'putSource' | 'putCover' | 'deleteBook';
@@ -50,6 +50,16 @@ export interface StoredChunk extends ChunkPlan {
   audioKey?: string | null;
   bytes?: number | null;
   createdAt?: number | null;
+  /** Exact audio length, measured by decoding the local audio (§9.4). */
+  durationMs?: number | null;
+}
+
+/** Word timings recognized server-side for one chunk's audio (§9.4), cached. */
+export interface WordTimingsRow {
+  bookId: string;
+  chapterIdx: number;
+  chunkIdx: number;
+  timings: ChunkWordTimings;
 }
 
 export interface BlobRow {
@@ -68,6 +78,7 @@ export const db = new Dexie('readerfriend') as Dexie & {
   progress: EntityTable<Progress, 'bookId'>;
   outbox: Table<OutboxEntry, number>;
   kv: EntityTable<{ key: string; value: unknown }, 'key'>;
+  wordTimings: Table<WordTimingsRow, [string, number, number]>;
 };
 
 db.version(1).stores({
@@ -79,4 +90,9 @@ db.version(1).stores({
   progress: 'bookId',
   outbox: '++id, bookId',
   kv: 'key',
+});
+
+// v2: local cache of server-recognized word timings (§9.4 word level).
+db.version(2).stores({
+  wordTimings: '[bookId+chapterIdx+chunkIdx], bookId',
 });

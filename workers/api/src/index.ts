@@ -15,6 +15,7 @@ import type {
   Book,
   ChapterMeta,
   ChunkPlan,
+  ChunkWordTimings,
   CreateBookRequest,
   Progress,
 } from '@readerfriend/shared';
@@ -37,6 +38,7 @@ import {
   progressFromRow,
 } from './db';
 import { TtsError, fetchTtsModelsCached, requestSpeech } from './tts';
+import { STT_MODEL, SttError, transcribeWords } from './stt';
 
 type App = Hono<{ Bindings: Env }>;
 
@@ -66,8 +68,14 @@ app.notFound((c) => c.json({ error: 'Not found' }, 404));
 
 // --- helpers ---
 
-function errJson(message: string, status: number, extra: Record<string, string> = {}): Response {
-  return new Response(JSON.stringify({ error: message }), {
+function errJson(
+  message: string,
+  status: number,
+  extra: Record<string, string> = {},
+  /** Machine-readable reason, for clients that react differently per cause. */
+  code?: string,
+): Response {
+  return new Response(JSON.stringify(code ? { error: message, code } : { error: message }), {
     status,
     headers: { 'Content-Type': 'application/json; charset=UTF-8', ...extra },
   });
@@ -479,8 +487,9 @@ app.post('/api/books/:id/chapters/:chapterIdx/chunks/:chunkIdx/audio', async (c)
           const data = await new Response(toR2).arrayBuffer();
           await c.env.BUCKET.put(key, data, { httpMetadata: { contentType: 'audio/mpeg' } });
         }
+        // New audio invalidates word timings recognized from any previous render.
         await c.env.DB.prepare(
-          'UPDATE chunks SET audio_key = ?, voice = ?, model = ?, bytes = ?, created_at = ? WHERE book_id = ? AND chapter_idx = ? AND chunk_idx = ?',
+          'UPDATE chunks SET audio_key = ?, voice = ?, model = ?, bytes = ?, created_at = ?, word_timings = NULL WHERE book_id = ? AND chapter_idx = ? AND chunk_idx = ?',
         )
           .bind(key, voice, model, bytes, Date.now(), bookId, chapterIdx, chunkIdx)
           .run();
@@ -511,6 +520,70 @@ app.get('/api/books/:id/chapters/:chapterIdx/chunks/:chunkIdx/audio', async (c) 
   return new Response(obj.body, {
     headers: { 'Content-Type': 'audio/mpeg', 'Content-Length': String(obj.size) },
   });
+});
+
+// --- word timings (speech-to-text over generated audio, SPEC §9.4) ---
+
+/**
+ * Get-or-create the word timings for a chunk's generated audio. Cached in D1
+ * after the first call, so each chunk is recognized once and every device
+ * shares the result. Returns raw recognizer words; clients align them to the
+ * chunk text. 409 while the chunk has no audio (including the brief window
+ * before a fresh render's background R2 write lands — clients retry).
+ */
+app.post('/api/books/:id/chapters/:chapterIdx/chunks/:chunkIdx/timings', async (c) => {
+  const bookId = c.req.param('id');
+  const chapterIdx = parseIdx(c.req.param('chapterIdx'));
+  const chunkIdx = parseIdx(c.req.param('chunkIdx'));
+  if (chapterIdx === null || chunkIdx === null) {
+    return c.json({ error: 'chapter and chunk indices must be non-negative integers' }, 400);
+  }
+  const row = await c.env.DB.prepare(
+    'SELECT audio_key, word_timings FROM chunks WHERE book_id = ? AND chapter_idx = ? AND chunk_idx = ?',
+  )
+    .bind(bookId, chapterIdx, chunkIdx)
+    .first<{ audio_key: string | null; word_timings: string | null }>();
+  if (!row) return c.json({ error: 'Chunk not found' }, 404);
+
+  if (row.word_timings) {
+    try {
+      const timings = JSON.parse(row.word_timings) as ChunkWordTimings;
+      return c.json({ timings }, 200, { 'X-Cache': 'hit' });
+    } catch {
+      // Unreadable row — recognize again and overwrite it.
+    }
+  }
+  if (!row.audio_key) return errJson('Audio not generated yet', 409, {}, 'no_audio');
+  const obj = await c.env.BUCKET.get(row.audio_key);
+  if (!obj) return errJson('Audio not in storage yet', 409, {}, 'no_audio');
+
+  let words: ChunkWordTimings['words'];
+  try {
+    words = await transcribeWords(c.env, obj.body);
+  } catch (err) {
+    if (err instanceof SttError) {
+      const extra: Record<string, string> = {};
+      if (err.retryAfter) extra['Retry-After'] = err.retryAfter;
+      return errJson(err.message, err.status, extra, err.code);
+    }
+    throw err;
+  }
+
+  const timings: ChunkWordTimings = {
+    v: 1,
+    model: STT_MODEL,
+    audioBytes: obj.size,
+    words,
+    createdAt: Date.now(),
+  };
+  // Only if the audio is still the one we transcribed (a concurrent
+  // regeneration resets audio_key and must not inherit these timings).
+  await c.env.DB.prepare(
+    'UPDATE chunks SET word_timings = ? WHERE book_id = ? AND chapter_idx = ? AND chunk_idx = ? AND audio_key = ?',
+  )
+    .bind(JSON.stringify(timings), bookId, chapterIdx, chunkIdx, row.audio_key)
+    .run();
+  return c.json({ timings }, 200, { 'X-Cache': 'miss' });
 });
 
 // --- progress & settings ---

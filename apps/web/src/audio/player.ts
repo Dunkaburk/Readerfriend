@@ -20,6 +20,8 @@ export interface AudioElementLike {
   defaultPlaybackRate: number;
   preservesPitch: boolean;
   paused: boolean;
+  /** NaN until metadata loads (real elements); absent on minimal fakes. */
+  readonly duration?: number;
   play(): Promise<void> | void;
   pause(): void;
   addEventListener(type: string, cb: (ev?: unknown) => void): void;
@@ -51,6 +53,8 @@ export class PingPongPlayer {
   private handlers = new Set<Handler>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private destroyed = false;
+  /** A fraction seek waiting for its element's duration (see seekFraction). */
+  private pendingFraction: { el: AudioElementLike; frac: number } | null = null;
 
   constructor(opts: PingPongPlayerOptions = {}) {
     const createElement =
@@ -87,6 +91,14 @@ export class PingPongPlayer {
       // nothing is audible before HAVE_METADATA, so it lands in time.
       el.addEventListener('loadedmetadata', () => {
         if (el.playbackRate !== this.rate) el.playbackRate = this.rate;
+        // Metadata precedes any audible output, so a deferred fraction seek
+        // lands before playback starts from 0.
+        const pending = this.pendingFraction;
+        if (pending && pending.el === el) {
+          this.pendingFraction = null;
+          const d = finiteDuration(el);
+          if (d !== null) el.currentTime = pending.frac * d;
+        }
       });
     }
     this.startTimer(opts.positionIntervalMs ?? 250);
@@ -103,6 +115,7 @@ export class PingPongPlayer {
 
   /** Load the queue and start (paused) at `startIndex`. */
   loadQueue(tracks: PlayerTrack[], startIndex: number): void {
+    this.pendingFraction = null;
     this.tracks = tracks;
     this.index = Math.max(0, Math.min(startIndex, tracks.length - 1));
     this.activeIdx = 0;
@@ -138,8 +151,8 @@ export class PingPongPlayer {
   }
 
   get durationMs(): number {
-    const d = (this.elements[this.activeIdx] as unknown as { duration?: number }).duration;
-    return typeof d === 'number' && Number.isFinite(d) ? Math.round(d * 1000) : 0;
+    const d = finiteDuration(this.elements[this.activeIdx]!);
+    return d !== null ? Math.round(d * 1000) : 0;
   }
 
   get playbackRate(): number {
@@ -159,8 +172,27 @@ export class PingPongPlayer {
 
   /** Seek within the current chunk. */
   seek(ms: number): void {
+    this.pendingFraction = null;
     const el = this.elements[this.activeIdx]!;
     el.currentTime = Math.max(0, ms / 1000);
+  }
+
+  /**
+   * Seek to a fraction (0–1) of the current chunk. A freshly loaded track has
+   * no duration until its metadata arrives; the seek then waits for it rather
+   * than guessing — a guessed duration landed taps sentences away (§9.4).
+   * Any later seek or load supersedes a waiting one.
+   */
+  seekFraction(frac: number): void {
+    const f = Math.max(0, Math.min(1, frac));
+    const el = this.elements[this.activeIdx]!;
+    const d = finiteDuration(el);
+    if (d !== null) {
+      this.pendingFraction = null;
+      el.currentTime = f * d;
+      return;
+    }
+    this.pendingFraction = { el, frac: f };
   }
 
   setRate(rate: number): void {
@@ -176,6 +208,7 @@ export class PingPongPlayer {
   /** Jump to a specific queue position (skip forward/back by chunk). */
   jumpTo(index: number): void {
     if (index < 0 || index >= this.tracks.length) return;
+    this.pendingFraction = null;
     const previous = this.tracks[this.index];
     const idleIdx = (this.activeIdx === 0 ? 1 : 0) as 0 | 1;
     // Reuse the idle element for the new track to avoid resetting the active one.
@@ -216,6 +249,7 @@ export class PingPongPlayer {
 
   destroy(): void {
     this.destroyed = true;
+    this.pendingFraction = null;
     if (this.timer) clearInterval(this.timer);
     for (const el of this.elements) {
       el.pause();
@@ -258,4 +292,10 @@ export class PingPongPlayer {
       this.emit({ type: 'position', ms: this.positionMs });
     }, intervalMs);
   }
+}
+
+/** The element's duration in seconds, or null while unknown (NaN/Infinity/0). */
+function finiteDuration(el: AudioElementLike): number | null {
+  const d = el.duration;
+  return typeof d === 'number' && Number.isFinite(d) && d > 0 ? d : null;
 }

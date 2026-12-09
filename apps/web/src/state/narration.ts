@@ -7,20 +7,40 @@
  */
 
 import { create } from 'zustand';
-import type { Chunk } from '@readerfriend/shared';
+import { msForOffset, type Chunk } from '@readerfriend/shared';
 import { db } from '../db/dexie';
 import { useSettingsStore } from './settings';
 import { generationQueue } from '../audio/generationQueue';
 import { ChunkNotGeneratedError, getCachedChunkAudio, resolveChunkAudio } from '../audio/audioStore';
 import { PingPongPlayer, type PlayerEvent } from '../audio/player';
+import { measureAudioDurationMs } from '../audio/duration';
+import { cancelPendingWordTimings, getAlignedWordTimings, requestWordTimings } from '../audio/wordTimings';
 import { blobStore } from '../adapters/blobStore.dexie';
 
 /** §9.2 prefetch: keep at least this many chunks (~10 min audio) ahead. */
 const AHEAD_CHUNKS = 5;
 const PROGRESS_INTERVAL_MS = 5_000;
+/** Start word-timed seeks slightly early so the first syllable is not clipped. */
+const SEEK_LEAD_MS = 100;
 
 /** The plan fields narration needs — local StoredChunk rows satisfy this. */
-export type NarratableChunk = Pick<Chunk, 'chunkIdx' | 'charStart' | 'charEnd' | 'text'>;
+export type NarratableChunk = Pick<Chunk, 'chunkIdx' | 'charStart' | 'charEnd' | 'text'> & {
+  /** Exact audio length when measured earlier on this device. */
+  durationMs?: number | null;
+};
+
+/** Where playback starts within the first chunk: ms, or a chapter text offset. */
+export type StartAt = number | { offset: number };
+
+/** Live playback position, read straight from the audio element. */
+export interface PlaybackClock {
+  bookId: string;
+  chapterIdx: number;
+  chunkIdx: number;
+  positionMs: number;
+  /** Exact (decoded) length when measured, else the element's estimate; 0 if unknown. */
+  durationMs: number;
+}
 
 interface NarrationState {
   active: boolean;
@@ -37,7 +57,7 @@ interface NarrationState {
   waiting: boolean;
   error: string | null;
 
-  start(bookId: string, chapterIdx: number, chapterTitle: string, chunks: NarratableChunk[], startChunkIdx?: number, startMs?: number): Promise<void>;
+  start(bookId: string, chapterIdx: number, chapterTitle: string, chunks: NarratableChunk[], startChunkIdx?: number, startAt?: StartAt): Promise<void>;
   stop(): void;
   toggle(): void;
   play(): void;
@@ -46,8 +66,13 @@ interface NarrationState {
   prevChunk(): void;
   /** Jump playback to a chunk of the active session (§9.4 tap-to-play). */
   seekToChunk(chunkIdx: number): void;
-  /** Jump to a position within a chunk of the active session (sentence taps). */
+  /** Jump to a position within a chunk of the active session. */
   seekToChunkPosition(chunkIdx: number, positionMs: number): void;
+  /**
+   * Jump to where a chapter text offset is spoken (sentence taps, §9.4):
+   * exact with word timings, else by fraction of the chunk's real duration.
+   */
+  seekToChunkOffset(chunkIdx: number, charOffset: number): void;
   skip(seconds: number): void;
   setRate(rate: number): void;
 }
@@ -66,16 +91,22 @@ export const useNarration = create<NarrationState>()((set, get) => ({
   waiting: false,
   error: null,
 
-  async start(bookId, chapterIdx, chapterTitle, chunks, startChunkIdx, startMs) {
+  async start(bookId, chapterIdx, chapterTitle, chunks, startChunkIdx, startAt) {
     get().stop();
     const byIdx = new Map<number, NarratableChunk>();
-    for (const c of chunks) byIdx.set(c.chunkIdx, c);
+    const durations = new Map<number, number>();
+    for (const c of chunks) {
+      byIdx.set(c.chunkIdx, c);
+      if (c.durationMs) durations.set(c.chunkIdx, c.durationMs);
+    }
     session = {
       bookId,
       chapterIdx,
       chapterTitle,
       byIdx,
       order: chunks.map((c) => c.chunkIdx),
+      durations,
+      measuring: new Set(),
     };
 
     const first = startChunkIdx ?? chunks[0]?.chunkIdx;
@@ -106,7 +137,10 @@ export const useNarration = create<NarrationState>()((set, get) => ({
     queueUnsub = generationQueue.subscribe(() => void refreshAhead());
     progressTimer = setInterval(() => void persistProgress(), PROGRESS_INTERVAL_MS);
 
-    await playChunk(first, { autoplay: true, startMs });
+    await playChunk(first, {
+      autoplay: true,
+      ...(typeof startAt === 'number' ? { startMs: startAt } : startAt ? { startOffset: startAt.offset } : {}),
+    });
   },
 
   stop() {
@@ -121,6 +155,7 @@ export const useNarration = create<NarrationState>()((set, get) => ({
       queueUnsub = undefined;
     }
     teardownMediaSession();
+    cancelPendingWordTimings();
     if (wasActive) void persistProgress(posMs);
     player?.destroy();
     player = null;
@@ -193,6 +228,26 @@ export const useNarration = create<NarrationState>()((set, get) => ({
     void playChunk(chunkIdx, { autoplay: true, startMs: positionMs > 0 ? positionMs : undefined });
   },
 
+  seekToChunkOffset(chunkIdx, charOffset) {
+    const sess = session;
+    const chunk = sess?.byIdx.get(chunkIdx);
+    if (!sess || !chunk) return;
+    // Same rule as seekToChunkPosition: a pending cross-chunk wait owns the
+    // player, so route through playChunk unless this chunk is loaded.
+    if (get().chunkIdx === chunkIdx && !get().waiting && player) {
+      const ms = msForChunkOffset(sess, chunk, charOffset);
+      if (ms !== null) {
+        player.seek(ms);
+        set({ positionMs: ms });
+      } else {
+        player.seekFraction(fractionOf(chunk, charOffset));
+        set({ positionMs: player.positionMs });
+      }
+      return;
+    }
+    void playChunk(chunkIdx, { autoplay: true, startOffset: charOffset });
+  },
+
   skip(seconds) {
     if (!player) return;
     const target = get().positionMs + seconds * 1000;
@@ -223,6 +278,10 @@ interface Session {
   chapterTitle: string;
   byIdx: Map<number, NarratableChunk>;
   order: number[];
+  /** chunkIdx → exact audio length (decoded), filled as chunks resolve. */
+  durations: Map<number, number>;
+  /** Chunks whose duration is being measured right now. */
+  measuring: Set<number>;
 }
 
 let session: Session | null = null;
@@ -250,7 +309,7 @@ function nextOrderIdx(delta: number): number | undefined {
 /** Resolve audio for one chunk and point the player at it. */
 async function playChunk(
   chunkIdx: number | undefined,
-  opts: { autoplay: boolean; startMs?: number } = { autoplay: true },
+  opts: { autoplay: boolean; startMs?: number; startOffset?: number } = { autoplay: true },
 ): Promise<void> {
   if (!session || !player || chunkIdx === undefined) return;
   const sess = session;
@@ -287,11 +346,20 @@ async function playChunk(
   const existing = urls.get(chunkIdx);
   const url = existing ?? URL.createObjectURL(blob);
   if (!existing) urls.set(chunkIdx, url);
+  noteChunkAudio(sess, chunkIdx, blob, true);
   player.loadQueue([{ url, chunkIdx }], 0);
-  if (opts.startMs) player.seek(opts.startMs);
+  let startMs = opts.startMs;
+  if (opts.startOffset !== undefined) {
+    const ms = msForChunkOffset(sess, chunk, opts.startOffset);
+    if (ms !== null) startMs = ms;
+    // No timings or measured duration yet: seek by fraction once the
+    // element knows its duration (never against a guessed one).
+    else player.seekFraction(fractionOf(chunk, opts.startOffset));
+  }
+  if (startMs) player.seek(startMs);
   useNarration.setState({
     chunkIdx,
-    positionMs: opts.startMs ?? 0,
+    positionMs: startMs ?? 0,
     waiting: false,
     error: null,
     playing: opts.autoplay,
@@ -387,16 +455,87 @@ async function refreshAhead(): Promise<void> {
     if (!blob) break; // gap: wait for the queue to fill it
     const url = URL.createObjectURL(blob);
     urls.set(idx, url);
+    noteChunkAudio(sess, idx, blob, false);
     p.extendQueue([{ url, chunkIdx: idx }]);
     queued.add(idx);
   }
 }
 
+/**
+ * Follow-up once a chunk's audio is in hand: request its word timings (the
+ * playhead chunk first) and measure its exact duration, persisted on the
+ * local chunk row so later sessions start with it (§9.4).
+ */
+function noteChunkAudio(sess: Session, chunkIdx: number, blob: Blob, isPlayhead: boolean): void {
+  const chunk = sess.byIdx.get(chunkIdx);
+  if (!chunk) return;
+  requestWordTimings(
+    [
+      {
+        bookId: sess.bookId,
+        chapterIdx: sess.chapterIdx,
+        chunk,
+        audioBytes: blob.size,
+        durationMs: sess.durations.get(chunkIdx),
+      },
+    ],
+    { front: isPlayhead },
+  );
+  if (sess.durations.has(chunkIdx) || sess.measuring.has(chunkIdx)) return;
+  sess.measuring.add(chunkIdx);
+  void measureAudioDurationMs(blob).then(async (ms) => {
+    sess.measuring.delete(chunkIdx);
+    if (ms === null) return;
+    sess.durations.set(chunkIdx, ms);
+    await db.chunks.update([sess.bookId, sess.chapterIdx, chunkIdx], { durationMs: ms }).catch(() => undefined);
+  });
+}
+
+/** Position of a chapter text offset within its chunk, 0–1, by characters. */
+function fractionOf(chunk: NarratableChunk, charOffset: number): number {
+  const len = chunk.charEnd - chunk.charStart;
+  return len > 0 ? Math.max(0, Math.min(1, (charOffset - chunk.charStart) / len)) : 0;
+}
+
+/**
+ * Where a chapter text offset is spoken in its chunk: exact from word
+ * timings, else proportional to the measured duration. Null when neither is
+ * known yet — the caller then seeks by fraction once metadata loads.
+ */
+function msForChunkOffset(sess: Session, chunk: NarratableChunk, charOffset: number): number | null {
+  const timings = getAlignedWordTimings(sess.bookId, sess.chapterIdx, chunk.chunkIdx);
+  if (timings) return Math.max(0, msForOffset(timings.words, charOffset - chunk.charStart) - SEEK_LEAD_MS);
+  const duration = sess.durations.get(chunk.chunkIdx);
+  return duration ? Math.round(fractionOf(chunk, charOffset) * duration) : null;
+}
+
+/**
+ * The live playback position for the highlight loop (§9.4), read from the
+ * audio element on demand — not the 250ms store tick, which is too coarse
+ * for words (~300ms each).
+ */
+export function getPlaybackClock(): PlaybackClock | null {
+  const sess = session;
+  const p = player;
+  if (!sess || !p) return null;
+  const chunkIdx = p.currentChunkIdx;
+  if (chunkIdx < 0) return null;
+  return {
+    bookId: sess.bookId,
+    chapterIdx: sess.chapterIdx,
+    chunkIdx,
+    positionMs: p.positionMs,
+    durationMs: sess.durations.get(chunkIdx) ?? p.durationMs,
+  };
+}
+
 function handlePlayerEvent(ev: PlayerEvent): void {
   switch (ev.type) {
-    case 'position':
-      useNarration.setState({ positionMs: ev.ms, durationMs: player?.durationMs ?? 0 });
+    case 'position': {
+      const measured = player ? session?.durations.get(player.currentChunkIdx) : undefined;
+      useNarration.setState({ positionMs: ev.ms, durationMs: measured ?? player?.durationMs ?? 0 });
       break;
+    }
     case 'chunkChange': {
       const chunkIdx = ev.chunkIdx;
       useNarration.setState({ chunkIdx, positionMs: 0 });

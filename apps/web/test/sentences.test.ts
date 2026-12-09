@@ -1,10 +1,12 @@
 /**
- * Interpolated sentence windows (§9.4 enhancement).
+ * Interpolated sentence windows (§9.4 enhancement) and the live
+ * sentence/word highlight target (word timings when available).
  */
 
 import { describe, expect, it } from 'vitest';
+import { alignWords, type RecognizedWord } from '@readerfriend/shared';
 import {
-  chunkOffsetToMs,
+  liveHighlightAt,
   sentenceStartForOffset,
   sentenceWindowAt,
 } from '../src/reader/sentences';
@@ -77,18 +79,49 @@ describe('sentenceStartForOffset', () => {
   });
 });
 
-describe('chunkOffsetToMs', () => {
-  it('interpolates by character position', () => {
-    const len = CHUNK.charEnd - CHUNK.charStart;
-    expect(chunkOffsetToMs(CHUNK, CHUNK.charStart, 60_000)).toBe(0);
-    expect(chunkOffsetToMs(CHUNK, CHUNK.charEnd, 60_000)).toBe(60_000);
-    const mid = CHUNK.charStart + Math.floor(len / 2);
-    expect(chunkOffsetToMs(CHUNK, mid, 60_000)).toBe(Math.round((60_000 * (mid - CHUNK.charStart)) / len));
+describe('liveHighlightAt', () => {
+  // One recognized word per text word, 400ms apart, after 300ms of silence.
+  const rec: RecognizedWord[] = TEXT.split(' ').map((word, i) => ({
+    word,
+    startMs: 300 + i * 400,
+    endMs: 300 + i * 400 + 350,
+  }));
+  const words = alignWords(TEXT, rec)!.words;
+
+  /** Text of an absolute range, for readable assertions. */
+  const textOf = (r: { start: number; end: number } | null) =>
+    r ? TEXT.slice(r.start - 100, r.end - 100).trimEnd() : null;
+
+  it('follows word timings: the spoken word and its sentence', () => {
+    // "Second" is word index 3 → starts at 300 + 3*400 = 1500ms.
+    const at = liveHighlightAt(CHUNK, 1_600, 60_000, words);
+    expect(textOf(at.word)).toBe('Second');
+    expect(textOf(at.sentence)).toBe('Second one is a bit longer!');
   });
 
-  it('clamps offsets outside the chunk and handles an unknown duration', () => {
-    expect(chunkOffsetToMs(CHUNK, CHUNK.charStart - 100, 60_000)).toBe(0);
-    expect(chunkOffsetToMs(CHUNK, CHUNK.charEnd + 100, 60_000)).toBe(60_000);
-    expect(chunkOffsetToMs(CHUNK, CHUNK.charStart + 10, 0)).toBe(0);
+  it('holds the last word through the pause after it', () => {
+    // "here" (index 2) spans 1100–1450ms; at 1480ms nothing new has started.
+    const at = liveHighlightAt(CHUNK, 1_480, 60_000, words);
+    expect(textOf(at.word)).toBe('here');
+    expect(textOf(at.sentence)).toBe('First sentence here.');
+  });
+
+  it('shows the first sentence and no word during leading silence', () => {
+    const at = liveHighlightAt(CHUNK, 100, 60_000, words);
+    expect(at.word).toBeNull();
+    expect(textOf(at.sentence)).toBe('First sentence here.');
+  });
+
+  it('ignores the linear estimate when timings exist', () => {
+    // Linear interpolation over a 60s duration would still be in sentence 1
+    // at 4.5s; the timings say the last sentence ("Short", index 9 → 3900ms).
+    const at = liveHighlightAt(CHUNK, 4_500, 60_000, words);
+    expect(textOf(at.sentence)).toBe('Short end.');
+  });
+
+  it('falls back to the interpolated sentence and no word without timings', () => {
+    const at = liveHighlightAt(CHUNK, 60_000, 60_000, null);
+    expect(at.word).toBeNull();
+    expect(textOf(at.sentence)).toBe('Short end.');
   });
 });
