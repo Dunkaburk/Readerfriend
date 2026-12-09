@@ -16,6 +16,7 @@ import type {
   LibraryResponse,
   Progress,
 } from '@readerfriend/shared';
+import { droppedText, median, paceDistance } from '../src/takes';
 
 const TOKEN = 'test-token-0123456789abcdef';
 const API = 'https://internal.test';
@@ -562,6 +563,128 @@ describe('TTS audio endpoint', () => {
     });
     expect(res.status).toBe(400);
     assertNoOpenRouterCalls();
+  });
+});
+
+describe('renders that dropped part of their text (takes.ts)', () => {
+  /** 600 characters of chunk text; the voice's usual pace below is 0.1 characters per byte. */
+  const TEXT = 'Word '.repeat(120);
+  const FULL = new Uint8Array(6000).fill(0xaa); // the usual pace: all of the text
+  const SHORT = new Uint8Array(3000).fill(0xbb); // twice too fast: half the text dropped
+  const SHORTISH = new Uint8Array(4000).fill(0xcc); // still too fast, but closer
+
+  /** A book whose chunk 0/0 holds TEXT, with `references` finished chunks setting the usual pace. */
+  async function seed(references: number): Promise<void> {
+    await seedBook();
+    await SELF.fetch(`${API}/api/settings`, {
+      method: 'PUT',
+      headers: jsonHeaders,
+      body: JSON.stringify({ model: 'test/tts:free', voice: 'narrator' }),
+    });
+    await env.DB.prepare('UPDATE chunks SET text = ? WHERE book_id = ? AND chapter_idx = 0 AND chunk_idx = 0')
+      .bind(TEXT, BOOK_ID)
+      .run();
+    for (let i = 1; i <= references; i++) {
+      await env.DB.prepare(
+        "INSERT INTO chunks (book_id, chapter_idx, chunk_idx, char_start, char_end, text, audio_key, voice, model, bytes, created_at) VALUES (?, 1, ?, 0, 600, ?, 'k', 'narrator', 'test/tts:free', 6000, 0)",
+      )
+        .bind(BOOK_ID, i, 'x'.repeat(600))
+        .run();
+    }
+  }
+
+  /** OpenRouter answers each speech request with the next take (a number is an error status). */
+  function takes(...answers: Array<Uint8Array | number>): void {
+    let n = 0;
+    openRouterHandler = () => {
+      const answer = answers[Math.min(n++, answers.length - 1)]!;
+      return typeof answer === 'number'
+        ? new Response('{"error":"busy"}', { status: answer })
+        : new Response(answer, { status: 200, headers: { 'Content-Type': 'audio/mpeg' } });
+    };
+  }
+
+  async function generate(): Promise<{ res: Response; body: Uint8Array }> {
+    const res = await SELF.fetch(`${API}/api/books/${BOOK_ID}/chapters/0/chunks/0/audio`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: '{}',
+    });
+    return { res, body: new Uint8Array(await res.arrayBuffer()) };
+  }
+
+  async function storedBytes(): Promise<number | null> {
+    const obj = await env.BUCKET.get(`books/${BOOK_ID}/audio/0/0.mp3`);
+    const row = await env.DB.prepare('SELECT bytes FROM chunks WHERE book_id = ? AND chapter_idx = 0 AND chunk_idx = 0')
+      .bind(BOOK_ID)
+      .first<{ bytes: number | null }>();
+    expect(row?.bytes ?? null).toBe(obj?.size ?? null);
+    return obj?.size ?? null;
+  }
+
+  it('renders again when a take is too short for its text, and keeps the full one', async () => {
+    await seed(20);
+    takes(SHORT, FULL);
+    const { res, body } = await generate();
+    expect(res.status).toBe(200);
+    expect(openRouterCalls).toBe(2);
+    expect(body.length).toBe(FULL.length);
+    expect(await storedBytes()).toBe(FULL.length);
+  });
+
+  it('accepts a take at the usual pace without rendering again', async () => {
+    await seed(20);
+    takes(FULL);
+    await generate();
+    expect(openRouterCalls).toBe(1);
+  });
+
+  it('stops after two retakes and keeps the take closest to the usual pace', async () => {
+    await seed(20);
+    takes(SHORT, SHORTISH, SHORT);
+    const { body } = await generate();
+    expect(openRouterCalls).toBe(3);
+    expect(body.length).toBe(SHORTISH.length);
+    expect(await storedBytes()).toBe(SHORTISH.length);
+  });
+
+  it('keeps the first take when a retake fails', async () => {
+    await seed(20);
+    takes(SHORT, 503);
+    const { res, body } = await generate();
+    expect(res.status).toBe(200);
+    expect(openRouterCalls).toBe(2);
+    expect(body.length).toBe(SHORT.length);
+    expect(await storedBytes()).toBe(SHORT.length);
+  });
+
+  it('does not judge a take until the voice has a usual pace', async () => {
+    await seed(19);
+    takes(SHORT, FULL);
+    const { body } = await generate();
+    expect(openRouterCalls).toBe(1);
+    expect(body.length).toBe(SHORT.length);
+  });
+});
+
+describe('takes (unit)', () => {
+  it('flags a take well past the usual pace, and nothing else', () => {
+    expect(droppedText(600, 6000, 0.1)).toBe(false); // the usual pace
+    expect(droppedText(600, 5000, 0.1)).toBe(false); // 1.2× — within normal variation
+    expect(droppedText(600, 4400, 0.1)).toBe(true); // 1.36× — text dropped
+    expect(droppedText(600, 3000, null)).toBe(false); // no usual pace yet
+    expect(droppedText(200, 500, 0.1)).toBe(false); // too short to judge
+  });
+
+  it('takes the median', () => {
+    expect(median([])).toBeNull();
+    expect(median([3, 1, 2])).toBe(2);
+    expect(median([4, 1, 3, 2])).toBe(2.5);
+  });
+
+  it('measures how far a pace is from the usual one, either way', () => {
+    expect(paceDistance(600, 6000, 0.1)).toBeCloseTo(0);
+    expect(paceDistance(600, 3000, 0.1)).toBeCloseTo(paceDistance(600, 12000, 0.1));
   });
 });
 

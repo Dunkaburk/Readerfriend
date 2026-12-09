@@ -98,12 +98,15 @@ export interface AppSettings {
   marginWidth: number;
   speed: number;
   /**
-   * Legacy on/off for sentence highlighting, superseded by `highlightMode`.
-   * Still written (mode !== 'chunk') so builds that predate `highlightMode`
-   * keep behaving sensibly when they read synced settings.
+   * "Highlight while listening": whether narration highlights the text at
+   * all. Named before highlight modes existed; kept so saved settings carry
+   * over.
    */
   sentenceHighlight: boolean;
+  /** What is highlighted while `sentenceHighlight` is on. */
   highlightMode: HighlightMode;
+  /** Keep the narrated sentence in view by scrolling along with it. */
+  autoScroll: boolean;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -117,19 +120,13 @@ export const DEFAULT_SETTINGS: AppSettings = {
   speed: 1,
   sentenceHighlight: true,
   highlightMode: 'sentence',
+  autoScroll: true,
 };
 
-/**
- * The effective highlight mode. `sentenceHighlight` stays authoritative for
- * on/off and `highlightMode` only refines "on" into sentence or word: builds
- * that predate `highlightMode` still write `sentenceHighlight`, and the
- * server fills a missing `highlightMode` from DEFAULT_SETTINGS — so a legacy
- * "off" must win over a defaulted 'sentence'. The settings control writes
- * both consistently.
- */
-export function highlightModeOf(settings: Partial<AppSettings>): HighlightMode {
-  if (settings.sentenceHighlight === false) return 'chunk';
-  return settings.highlightMode === 'word' ? 'word' : 'sentence';
+/** What narration highlights, or null when highlighting is off. */
+export function highlightModeOf(settings: Partial<AppSettings>): HighlightMode | null {
+  if (settings.sentenceHighlight === false) return null;
+  return settings.highlightMode === 'word' || settings.highlightMode === 'chunk' ? settings.highlightMode : 'sentence';
 }
 
 /**

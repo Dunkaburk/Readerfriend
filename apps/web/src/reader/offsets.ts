@@ -135,16 +135,32 @@ export function scrollToOffset(segments: TextSegment[], charOffset: number, topI
 }
 
 /**
- * §9.4 step 4: bring the narrated text into view, but only when it is fully
- * off-screen — never fight the user's own scrolling. Returns whether it
- * scrolled, so the caller can tell its own scroll events from the user's.
+ * §9.4 step 4: keep the narrated text [start, end) in view. Nothing happens
+ * while it lies between 15% and 85% of the viewport height; otherwise it
+ * smooth-scrolls so the text starts 15% down. Returns whether it scrolled,
+ * so the caller can tell its own scroll events from the user's.
  */
-export function scrollOffsetIntoViewIfNeeded(segments: TextSegment[], charOffset: number, inset = 96): boolean {
-  const rect = rectForPoint(pointForOffset(segments, charOffset));
-  if (!rect) return false;
-  if (rect.top >= 0 && rect.bottom <= window.innerHeight) return false;
-  window.scrollTo({ top: Math.max(0, rect.top + window.scrollY - inset) });
+export function keepRangeInView(segments: TextSegment[], start: number, end: number): boolean {
+  const ranges = domRangesFor(segments, start, end);
+  const first = ranges[0];
+  const last = ranges[ranges.length - 1];
+  const startNode = first?.node as unknown as Node | undefined;
+  const endNode = last?.node as unknown as Node | undefined;
+  if (!first || !last || !startNode?.isConnected || !endNode?.isConnected) return false;
+  const range = document.createRange();
+  range.setStart(startNode, Math.min(first.start, textLength(startNode)));
+  range.setEnd(endNode, Math.min(last.end, textLength(endNode)));
+  const rect = range.getBoundingClientRect();
+  if (rect.top === 0 && rect.bottom === 0) return false;
+  const bandTop = window.innerHeight * 0.15;
+  const bandBottom = window.innerHeight * 0.85;
+  if (rect.top >= bandTop && rect.bottom <= bandBottom) return false;
+  window.scrollTo({ top: Math.max(0, window.scrollY + rect.top - bandTop), behavior: 'smooth' });
   return true;
+}
+
+function textLength(node: Node): number {
+  return typeof node.nodeValue === 'string' ? node.nodeValue.length : 0;
 }
 
 /**

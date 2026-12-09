@@ -16,7 +16,7 @@ import { useNarration } from '../state/narration';
 import { useSyncStatus, runSync, resetSyncWatermark } from '../sync/engine';
 import { dropCachedChunkAudio } from '../audio/audioStore';
 import { BackLink } from './ReaderScreen';
-import { HighlightModeControl } from '../components/HighlightModeControl';
+import { ListeningControls } from '../components/ListeningControls';
 
 export function SettingsScreen() {
   return (
@@ -255,7 +255,7 @@ function ReadingSection() {
         onChange={(marginWidth) => update({ marginWidth })}
       />
 
-      <HighlightModeControl className="mt-4" />
+      <ListeningControls className="mt-4" />
     </section>
   );
 }

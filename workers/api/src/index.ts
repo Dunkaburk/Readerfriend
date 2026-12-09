@@ -39,6 +39,7 @@ import {
 } from './db';
 import { TtsError, fetchTtsModelsCached, requestSpeech } from './tts';
 import { STT_MODEL, SttError, transcribeWords } from './stt';
+import { MAX_RETAKES, MIN_JUDGED_CHARS, RETAKE_BUDGET_MS, droppedText, paceDistance, usualCharsPerByte } from './takes';
 
 type App = Hono<{ Bindings: Env }>;
 
@@ -458,9 +459,7 @@ app.post('/api/books/:id/chapters/:chapterIdx/chunks/:chunkIdx/audio', async (c)
   // first also means a chunk's audio is in R2 by the time any client holds it.
   // The job runs under waitUntil so a client that disconnects mid-render still
   // gets its audio stored if the render finishes within the grace period.
-  const render = (async () => {
-    const data = await upstream.arrayBuffer();
-    if (data.byteLength === 0) return data; // answered as a 502 below, never stored
+  const store = async (data: ArrayBuffer): Promise<void> => {
     try {
       await c.env.BUCKET.put(key, data, { httpMetadata: { contentType: 'audio/mpeg' } });
       // New audio invalidates word timings recognized from any previous render.
@@ -472,6 +471,39 @@ app.post('/api/books/:id/chapters/:chapterIdx/chunks/:chunkIdx/audio', async (c)
     } catch (err) {
       // Still hand the client its audio; the next request regenerates.
       console.error('Audio persistence failed (will regenerate on next request):', err);
+    }
+  };
+  const render = (async () => {
+    const startedAt = Date.now();
+    let data = await upstream.arrayBuffer();
+    if (data.byteLength === 0) return data; // answered as a 502 below, never stored
+    // Judge against the other chunks, before this one joins them.
+    const chars = chunk.text.length;
+    const usual =
+      chars >= MIN_JUDGED_CHARS ? await usualCharsPerByte(c.env.DB, bookId, model, voice).catch(() => null) : null;
+    await store(data);
+
+    // A take too short for its text dropped part of it (takes.ts): render
+    // again while a retake still fits the client's patience, and keep the
+    // take closest to the voice's usual pace. The first take is already
+    // stored, so a retake that is cut short loses nothing.
+    for (let takes = 1; takes <= MAX_RETAKES && usual !== null && droppedText(chars, data.byteLength, usual); takes++) {
+      const elapsed = Date.now() - startedAt;
+      if (elapsed + elapsed / takes > RETAKE_BUDGET_MS) break;
+      console.warn(
+        `Chunk ${bookId}/${chapterIdx}/${chunkIdx}: ${data.byteLength} bytes is too short for ${chars} characters — rendering again`,
+      );
+      let retake: ArrayBuffer;
+      try {
+        retake = await (await requestSpeech(c.env.OPENROUTER_API_KEY, { model, voice, input: chunk.text })).arrayBuffer();
+      } catch (err) {
+        console.warn('Retake failed; keeping the best take so far:', err);
+        break;
+      }
+      if (retake.byteLength > 0 && paceDistance(chars, retake.byteLength, usual) < paceDistance(chars, data.byteLength, usual)) {
+        data = retake;
+        await store(data);
+      }
     }
     return data;
   })();

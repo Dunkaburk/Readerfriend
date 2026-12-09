@@ -18,6 +18,14 @@ interface SettingsState {
   replace(settings: AppSettings): void;
 }
 
+/**
+ * Fill settings a saved copy lacks — one written before the setting existed,
+ * locally or on the server — from the defaults.
+ */
+export function withDefaultSettings(settings: Partial<AppSettings> | undefined): AppSettings {
+  return { ...DEFAULT_SETTINGS, ...settings };
+}
+
 export const useSettingsStore = create<SettingsState>()(
   persist(
     (set) => ({
@@ -30,6 +38,10 @@ export const useSettingsStore = create<SettingsState>()(
     {
       name: 'readerfriend.settings',
       version: 1,
+      merge: (persisted, current) => {
+        const saved = (persisted ?? {}) as Partial<SettingsState>;
+        return { ...current, ...saved, settings: withDefaultSettings(saved.settings) };
+      },
     },
   ),
 );

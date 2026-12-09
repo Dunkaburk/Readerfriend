@@ -153,6 +153,22 @@ describe('pullLibrary', () => {
 });
 
 describe('settings sync', () => {
+  it('fills a setting the server copy predates from the defaults, and keeps a saved one', async () => {
+    const cleanup = engine.startSync();
+    try {
+      const { autoScroll: _notSavedYet, ...savedBefore } = DEFAULT_SETTINGS;
+      mock.queue.push(() => jsonResponse(200, { settings: { ...savedBefore, fontSize: 21 } }));
+      await engine.syncSettings();
+      expect(useSettingsStore.getState().settings).toMatchObject({ fontSize: 21, autoScroll: true });
+
+      mock.queue.push(() => jsonResponse(200, { settings: { ...DEFAULT_SETTINGS, autoScroll: false } }));
+      await engine.syncSettings();
+      expect(useSettingsStore.getState().settings.autoScroll).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+
   it('adopts server settings when this device has no unsynced edits', async () => {
     const cleanup = engine.startSync();
     try {

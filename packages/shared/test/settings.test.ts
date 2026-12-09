@@ -2,24 +2,21 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_SETTINGS, highlightModeOf } from '../src/types';
 
 describe('highlightModeOf', () => {
-  it('reads the mode written by the settings control', () => {
-    expect(highlightModeOf({ highlightMode: 'word', sentenceHighlight: true })).toBe('word');
-    expect(highlightModeOf({ highlightMode: 'sentence', sentenceHighlight: true })).toBe('sentence');
-    expect(highlightModeOf({ highlightMode: 'chunk', sentenceHighlight: false })).toBe('chunk');
+  it('reads the chosen mode while highlighting is on', () => {
+    expect(highlightModeOf({ sentenceHighlight: true, highlightMode: 'word' })).toBe('word');
+    expect(highlightModeOf({ sentenceHighlight: true, highlightMode: 'sentence' })).toBe('sentence');
+    expect(highlightModeOf({ sentenceHighlight: true, highlightMode: 'chunk' })).toBe('chunk');
+  });
+
+  it('is null while highlighting is off, whatever the mode', () => {
+    expect(highlightModeOf({ sentenceHighlight: false, highlightMode: 'word' })).toBeNull();
+    expect(highlightModeOf({ ...DEFAULT_SETTINGS, sentenceHighlight: false })).toBeNull();
   });
 
   it('defaults to sentence highlighting', () => {
     expect(highlightModeOf(DEFAULT_SETTINGS)).toBe('sentence');
-    expect(highlightModeOf({})).toBe('sentence');
-  });
-
-  it('honours settings from builds that predate highlightMode', () => {
-    expect(highlightModeOf({ sentenceHighlight: false })).toBe('chunk');
+    // Settings saved before highlight modes existed carry only the on/off flag.
     expect(highlightModeOf({ sentenceHighlight: true })).toBe('sentence');
-    // The server fills a missing highlightMode from the defaults: a legacy
-    // "off" must still win.
-    expect(highlightModeOf({ ...DEFAULT_SETTINGS, sentenceHighlight: false })).toBe('chunk');
-    // An older build switched highlighting back on after 'chunk' was chosen.
-    expect(highlightModeOf({ highlightMode: 'chunk', sentenceHighlight: true })).toBe('sentence');
+    expect(highlightModeOf({})).toBe('sentence');
   });
 });

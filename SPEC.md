@@ -293,8 +293,14 @@ POST   /api/books/:id/chapters/:chapterIdx/chunks/:chunkIdx/audio
            2. If audio_key is set and the object exists in R2, return the audio immediately
               with `X-Cache: hit`. Do not call OpenRouter.
            3. Otherwise call OpenRouter TTS with the chunk's stored text.
-           4. Tee the response stream: one branch to R2, one branch to the client.
-           5. Update the chunk row with audio_key, voice, model, bytes.
+           4. Read the whole render, store it in R2 and update the chunk row (audio_key, voice,
+              model, bytes) before answering.
+           5. Free models now and then drop part of the text. A take whose characters per audio
+              byte exceed 1.25× the voice's usual value (the median over the book's finished
+              chunks with the same model and voice, else the library's; texts under 300
+              characters are not judged) is rendered again — at most twice, and only while a
+              retake should finish within 240 s of the request. A retake closer to the usual
+              pace replaces the stored take.
            6. Return audio/mpeg with `X-Cache: miss`.
          → 200 audio/mpeg
          → 429 if OpenRouter rate-limits, with Retry-After passed through when present.
@@ -579,7 +585,9 @@ chapter plain text, and the reader renders that same chapter, we can map offsets
 2. Given a chunk's `char_start`/`char_end`, binary-search that array to produce a DOM `Range`.
 3. Wrap or highlight the range using CSS Custom Highlight API where available, falling back to
    injected `<span>` wrappers.
-4. Scroll it into view if it is off-screen and the user has not manually scrolled recently.
+4. Keep it in view (the "Auto-scroll to follow the narration" setting, on by default): once the
+   spoken sentence leaves the middle 15–85% of the viewport, smooth-scroll it to 15% from the top —
+   never within a few seconds of the user's own scrolling.
 
 Test that the offset mapping round-trips exactly. If plain-text extraction and DOM traversal ever
 disagree, highlighting drifts progressively through the chapter — the bug will look like "it works
@@ -620,9 +628,10 @@ neighbours). The recognizer's text is never trusted, only its timing.
 - Chunks without timings (pending, over quota, offline, poor match) highlight the interpolated
   sentence and no word — never a word that is probably wrong. In word mode the player bar says
   so: "Syncing words…" while they are on their way, "No word timing for this chunk" otherwise.
-- Highlight setting: chunk / sentence / word. The live highlight runs per animation frame from the
-  audio element's clock, and the chunk duration comes from decoding the audio (the element's
-  `duration` is a bitrate estimate for MP3s without an accurate Xing header).
+- Highlight setting: "Highlight while listening" on/off, then chunk / sentence / word. The live
+  highlight runs per animation frame from the audio element's clock, and the chunk duration comes
+  from decoding the audio (the element's `duration` is a bitrate estimate for MP3s without an
+  accurate Xing header).
 
 **Tap-to-play.** Tapping any paragraph should start audio from the chunk containing it — from the
 tapped word in word highlight mode, else from the start of the tapped sentence. This falls

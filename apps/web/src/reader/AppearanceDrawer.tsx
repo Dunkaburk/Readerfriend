@@ -7,7 +7,7 @@
 
 import { Link } from 'react-router-dom';
 import { useSettingsStore } from '../state/settings';
-import { HighlightModeControl } from '../components/HighlightModeControl';
+import { ListeningControls } from '../components/ListeningControls';
 
 interface AppearanceDrawerProps {
   open: boolean;
@@ -91,7 +91,7 @@ export function AppearanceDrawer({ open, onClose }: AppearanceDrawerProps) {
             value={settings.marginWidth}
             onChange={(marginWidth) => update({ marginWidth })}
           />
-          <HighlightModeControl className="mt-4" />
+          <ListeningControls className="mt-4" />
         </div>
 
         <div className="shrink-0 border-t border-black/10 px-4 py-3 dark:border-white/10">

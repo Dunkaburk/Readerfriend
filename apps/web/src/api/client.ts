@@ -33,9 +33,14 @@ function authHeader(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
-/** Generation streams a fresh TTS render — give slow providers room, but a
- *  hung request must never stall the generation queue permanently. */
-const GENERATE_TIMEOUT_MS = 120_000;
+/** Generation waits for a fresh TTS render — ~60s for a full chunk on the free
+ *  models, and the Worker renders again when a take dropped part of its text
+ *  (it starts a retake only if it should finish within 240s; see
+ *  workers/api/src/takes.ts). Each take has its own upstream cutoff, so a
+ *  hung request still never stalls the generation queue permanently. */
+const GENERATE_TIMEOUT_MS = 300_000;
+/** Recognizing a chunk's words takes seconds; the Worker gives up at 90s. */
+const TIMINGS_TIMEOUT_MS = 120_000;
 
 async function request(path: string, init?: RequestInit): Promise<Response> {
   const res = await fetch(API_BASE + path, {
@@ -157,7 +162,7 @@ export const api = {
   getChunkTimings(bookId: string, chapterIdx: number, chunkIdx: number): Promise<ChunkTimingsResponse> {
     return requestJson(`/api/books/${bookId}/chapters/${chapterIdx}/chunks/${chunkIdx}/timings`, {
       method: 'POST',
-      signal: AbortSignal.timeout(GENERATE_TIMEOUT_MS),
+      signal: AbortSignal.timeout(TIMINGS_TIMEOUT_MS),
     });
   },
 

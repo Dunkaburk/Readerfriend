@@ -19,7 +19,7 @@ import type { Book, Progress } from '@readerfriend/shared';
 import { api } from '../api/client';
 import { blobStore } from '../adapters/blobStore.dexie';
 import { db } from '../db/dexie';
-import { useSettingsStore } from '../state/settings';
+import { useSettingsStore, withDefaultSettings } from '../state/settings';
 import { useLibraryStore } from '../state/library';
 import { flushOutbox } from './outbox';
 
@@ -163,8 +163,11 @@ export async function syncSettings(): Promise<void> {
   const { settings } = useSettingsStore.getState();
   const localSnap = snapshotOf(settings);
   try {
-    const { settings: serverSettings } = await api.getSettings();
-    if (!serverSettings) return;
+    const { settings: fromServer } = await api.getSettings();
+    if (!fromServer) return;
+    // Compare like with like: a server copy saved before a setting existed
+    // gets its default here too, or it would look like an unsynced local edit.
+    const serverSettings = withDefaultSettings(fromServer);
     const serverSnap = snapshotOf(serverSettings);
     if (lastSyncedSettings !== null && localSnap !== lastSyncedSettings) {
       // Unsynced local edits: push them; they win on this device.

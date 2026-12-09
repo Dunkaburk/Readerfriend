@@ -12,13 +12,14 @@
  * segment (≤1 char of slack in the point round-trip).
  */
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 // The import side runs on linkedom — same tree walker, different DOM impl.
 import { parseHTML } from 'linkedom';
 import { normalizeText, planChapterChunks, type MiniNode } from '@readerfriend/shared';
 import {
   chunkIndexForOffset,
   domRangesFor,
+  keepRangeInView,
   mapOffsets,
   offsetForDomPoint,
   pointForOffset,
@@ -191,5 +192,43 @@ describe('offset mapping (§9.4 round trip)', () => {
     } finally {
       root.remove();
     }
+  });
+});
+
+describe('keepRangeInView (§9.4 step 4 auto-scroll)', () => {
+  /** Lays the range out at `top` (px from the viewport top), 40px tall, in a 1000px viewport. */
+  function layout(top: number) {
+    vi.spyOn(Range.prototype, 'getBoundingClientRect').mockReturnValue({ top, bottom: top + 40 } as DOMRect);
+    vi.spyOn(window, 'innerHeight', 'get').mockReturnValue(1000);
+    vi.spyOn(window, 'scrollY', 'get').mockReturnValue(500);
+    return vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined);
+  }
+
+  function sentence(): { segments: ReturnType<typeof mapOffsets>; start: number; end: number } {
+    const root = render('<p>First sentence here. Second sentence there.</p>');
+    return { segments: mapOffsets(root), start: 22, end: 45 };
+  }
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it('leaves the page alone while the text sits in the middle of the viewport', () => {
+    const scrollTo = layout(400);
+    const { segments, start, end } = sentence();
+    expect(keepRangeInView(segments, start, end)).toBe(false);
+    expect(scrollTo).not.toHaveBeenCalled();
+  });
+
+  it('smooth-scrolls text near the bottom up to 15% from the top', () => {
+    const scrollTo = layout(900);
+    const { segments, start, end } = sentence();
+    expect(keepRangeInView(segments, start, end)).toBe(true);
+    expect(scrollTo).toHaveBeenCalledWith({ top: 500 + 900 - 150, behavior: 'smooth' });
+  });
+
+  it('brings text above the viewport back down to 15% from the top', () => {
+    const scrollTo = layout(-300);
+    const { segments, start, end } = sentence();
+    expect(keepRangeInView(segments, start, end)).toBe(true);
+    expect(scrollTo).toHaveBeenCalledWith({ top: 500 - 300 - 150, behavior: 'smooth' });
   });
 });

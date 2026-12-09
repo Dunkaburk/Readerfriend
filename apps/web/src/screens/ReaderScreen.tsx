@@ -1,9 +1,10 @@
 /**
  * The reader (§6.1, §9.4, §10): chapter text with user typography, chrome
- * hidden while reading and revealed by tapping non-text space, chunk +
- * interpolated-sentence highlighting over the shared offset map, tap-to-play,
- * and progress restore + persistence (local immediately, server debounced
- * §6.4). While narration runs, it owns progress writes and the highlight.
+ * hidden while reading and revealed by tapping non-text space, passage /
+ * sentence / word highlighting over the shared offset map, auto-scroll that
+ * follows the narration, tap-to-play, and progress restore + persistence
+ * (local immediately, server debounced §6.4). While narration runs, it owns
+ * progress writes and the highlight.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
@@ -20,8 +21,8 @@ import {
   chunkIndexForOffset,
   mapOffsets,
   offsetAtEvent,
+  keepRangeInView,
   offsetAtViewportTop,
-  scrollOffsetIntoViewIfNeeded,
   scrollToOffset,
   textOf,
   type TextSegment,
@@ -38,6 +39,13 @@ import { liveHighlightAt, sentenceStartForOffset } from '../reader/sentences';
 import { dropResourceCache, resolveChapterImages } from '../reader/resources';
 import { TocDrawer } from '../reader/TocDrawer';
 import { AppearanceDrawer } from '../reader/AppearanceDrawer';
+
+/** Auto-scroll leaves the page alone this long after the reader scrolls it. */
+const USER_SCROLL_PAUSE_MS = 4000;
+/** Covers a smooth auto-scroll, so its scroll events are not taken for the reader's. */
+const AUTO_SCROLL_SETTLE_MS = 1200;
+/** How often auto-scroll checks the narrated sentence is still in view. */
+const FOLLOW_CHECK_MS = 250;
 
 interface Active {
   /** Offset into the chapter's normalized plain text. */
@@ -90,8 +98,8 @@ export function ReaderScreen() {
   const audioRestoreRef = useRef<{ chapterIdx: number; chunkIdx: number; ms: number } | null>(null);
   /** Time of the user's last manual scroll (auto-follow pauses briefly). */
   const lastUserScrollRef = useRef(0);
-  /** Time of our own last auto-scroll, so its scroll event is not taken for the user's. */
-  const autoScrollAtRef = useRef(0);
+  /** Until when scroll events come from our own smooth auto-scroll. */
+  const autoScrollUntilRef = useRef(0);
 
   const narratingHere = narrationActive && narrationBookId === bookId && narrationChapterIdx === chapterIdx;
   const shownChunk = narratingHere ? narrationChunkIdx : narratedChunk;
@@ -224,7 +232,7 @@ export function ReaderScreen() {
     if (!chapter) return;
     let timer: number | undefined;
     const onScroll = () => {
-      if (Date.now() - autoScrollAtRef.current > 300) lastUserScrollRef.current = Date.now();
+      if (Date.now() >= autoScrollUntilRef.current) lastUserScrollRef.current = Date.now();
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         const segments = segmentsRef.current;
@@ -242,9 +250,10 @@ export function ReaderScreen() {
   }, [chapter]);
 
   // One highlight at a time (§9.4): while narrating, the setting picks the
-  // passage, the sentence or the word. Layering the passage tint under the
-  // sentence/word read as two competing highlights.
-  // Word mode needs the Highlight API (see reader/highlight.ts).
+  // passage, the sentence or the word — or none (null) when highlighting is
+  // off. Layering the passage tint under the sentence/word read as two
+  // competing highlights. Word mode needs the Highlight API (see
+  // reader/highlight.ts).
   const requestedMode = highlightModeOf(settings);
   const highlightMode = requestedMode === 'word' && !supportsHighlightApi() ? 'sentence' : requestedMode;
 
@@ -253,40 +262,28 @@ export function ReaderScreen() {
   useEffect(() => {
     const root = contentRef.current;
     if (!root || !chapter) return;
-    if (shownChunk === null) return;
+    if (shownChunk === null || highlightMode === null) return;
     if (narratingHere && highlightMode !== 'chunk') return;
     const chunk = chapter.chunks.find((c) => c.chunkIdx === shownChunk);
     if (!chunk) return;
     return highlightChunk(root, segmentsRef.current, chunk.charStart, chunk.charEnd);
   }, [shownChunk, chapter, mappedAt, narratingHere, highlightMode]);
 
-  /**
-   * Auto-scroll to keep narrated text visible (§9.4 step 4): only when it is
-   * fully off-screen, and never within 4s of a manual scroll — we never fight
-   * the reader.
-   */
-  const followOffset = useCallback((charOffset: number) => {
-    if (Date.now() - lastUserScrollRef.current < 4000) return;
-    if (scrollOffsetIntoViewIfNeeded(segmentsRef.current, charOffset)) autoScrollAtRef.current = Date.now();
-  }, []);
+  const autoScroll = settings.autoScroll;
 
-  // Bring a newly narrated chunk into view.
-  useEffect(() => {
-    if (!narratingHere || shownChunk === null || !chapter) return;
-    const chunk = chapter.chunks.find((c) => c.chunkIdx === shownChunk);
-    if (!chunk) return;
-    followOffset(chunk.charStart);
-  }, [narratingHere, shownChunk, chapter, followOffset]);
-
-  // Live sentence/word highlight (§9.4). Runs per animation frame against
-  // the audio element's own clock (words last ~300ms; the store's 250ms tick
-  // would skip some), and repaints only when the highlighted range changes.
-  // Word timings, once a chunk has them, also place the sentence exactly;
-  // word mode shows the sentence only while its chunk's timings are pending.
+  // Live sentence/word highlight and auto-scroll (§9.4). Runs per animation
+  // frame against the audio element's own clock (words last ~300ms; the
+  // store's 250ms tick would skip some), and repaints only when the
+  // highlighted range changes. Word timings, once a chunk has them, also
+  // place the sentence exactly; word mode shows the sentence only while its
+  // chunk's timings are pending. Auto-scroll follows the spoken sentence in
+  // every mode, highlighted or not, and never within a few seconds of the
+  // reader's own scrolling — we never fight the reader.
   useEffect(() => {
     const root = contentRef.current;
     if (!root || !chapter || !bookId || chapterIdx === null) return;
-    if (!narratingHere || highlightMode === 'chunk') {
+    const paint = highlightMode === 'sentence' || highlightMode === 'word';
+    if (!narratingHere || (!paint && !autoScroll)) {
       clearSentenceHighlight(root);
       clearWordHighlight();
       return;
@@ -295,6 +292,7 @@ export function ReaderScreen() {
     let sentenceKey = '';
     let wordKey = '';
     let raf = 0;
+    let nextFollowCheck = 0;
     const tick = () => {
       raf = requestAnimationFrame(tick);
       const clock = getPlaybackClock();
@@ -303,6 +301,20 @@ export function ReaderScreen() {
       const timings = getAlignedWordTimings(bookId, chapterIdx, chunk.chunkIdx);
       const target = liveHighlightAt(chunk, clock.positionMs, clock.durationMs, timings?.words ?? null);
       const segments = segmentsRef.current;
+
+      const now = Date.now();
+      if (autoScroll && target.sentence && now >= nextFollowCheck) {
+        nextFollowCheck = now + FOLLOW_CHECK_MS;
+        if (
+          now - lastUserScrollRef.current >= USER_SCROLL_PAUSE_MS &&
+          now >= autoScrollUntilRef.current &&
+          keepRangeInView(segments, target.sentence.start, target.sentence.end)
+        ) {
+          autoScrollUntilRef.current = now + AUTO_SCROLL_SETTLE_MS;
+        }
+      }
+      if (!paint) return;
+
       const showWord = highlightMode === 'word' && timings !== null;
       const sentence = showWord ? null : target.sentence;
       const word = showWord ? target.word : null;
@@ -312,7 +324,6 @@ export function ReaderScreen() {
         sentenceKey = nextSentence;
         if (sentence) {
           highlightSentence(root, segments, sentence.start, sentence.end);
-          followOffset(sentence.start);
         } else {
           clearSentenceHighlight(root);
         }
@@ -322,7 +333,6 @@ export function ReaderScreen() {
         wordKey = nextWord;
         if (word) {
           highlightWord(segments, word.start, word.end);
-          followOffset(word.start);
         } else {
           clearWordHighlight();
         }
@@ -334,7 +344,7 @@ export function ReaderScreen() {
       clearSentenceHighlight(root);
       clearWordHighlight();
     };
-  }, [highlightMode, narratingHere, chapter, chapterIdx, bookId, mappedAt, followOffset]);
+  }, [highlightMode, autoScroll, narratingHere, chapter, chapterIdx, bookId, mappedAt]);
 
   // Stop narration when leaving the chapter or the book (predictable: one
   // chapter narrates at a time).
