@@ -93,19 +93,20 @@ body {
 :root[data-theme='dark'] ::highlight(rf-sentence) {
   background-color: rgb(209 160 95 / 0.4);
 }
-/* The word being spoken (word mode): the strongest tint plus an underline,
-   so it reads as distinct from the sentence tint it sits inside. */
+/* The word being spoken (word mode). Painted on its own — never over the
+   passage or sentence tint — so a little stronger than the sentence tint,
+   with an underline to carry it on short words. */
 ::highlight(rf-word) {
-  background-color: rgb(154 107 47 / 0.62);
+  background-color: rgb(154 107 47 / 0.45);
   text-decoration: underline 2px rgb(122 80 30);
   text-underline-offset: 3px;
 }
 :root[data-theme='sepia'] ::highlight(rf-word) {
-  background-color: rgb(154 107 47 / 0.66);
+  background-color: rgb(154 107 47 / 0.5);
   text-decoration: underline 2px rgb(110 72 26);
 }
 :root[data-theme='dark'] ::highlight(rf-word) {
-  background-color: rgb(209 160 95 / 0.62);
+  background-color: rgb(209 160 95 / 0.45);
   text-decoration: underline 2px rgb(232 196 140);
 }
 

@@ -397,7 +397,7 @@ describe('TTS audio endpoint', () => {
     return row?.audio_key ?? null;
   }
 
-  it('generates, tees to R2, then serves cache hits without OpenRouter', async () => {
+  it('generates, stores in R2, then serves cache hits without OpenRouter', async () => {
     await seedBook();
     await configureModel();
     mockSpeech(200, AUDIO, { 'Content-Length': String(AUDIO.length) });
@@ -413,8 +413,7 @@ describe('TTS audio endpoint', () => {
     expect(new Uint8Array(await gen.arrayBuffer())).toEqual(AUDIO);
     const callsAfterGen = openRouterCalls;
 
-    // The waitUntil persistence lands after the response.
-    await until(async () => (await chunkAudioKey()) !== null, 'chunk row update');
+    // Stored before the response: no waiting for background work.
     expect(await chunkAudioKey()).toBe(`books/${BOOK_ID}/audio/0/0.mp3`);
 
     // Second request is served from R2; no OpenRouter interceptor is pending.
@@ -434,15 +433,13 @@ describe('TTS audio endpoint', () => {
     await configureModel();
     mockSpeech(200, AUDIO, { 'Content-Length': String(AUDIO.length) });
 
-    // Drain the response so the tee's client branch does not backpressure the
-    // background R2 persistence (a tee stalls when either branch stalls).
     const gen = await SELF.fetch(`${API}/api/books/${BOOK_ID}/chapters/0/chunks/0/audio`, {
       method: 'POST',
       headers: jsonHeaders,
       body: '{}',
     });
     await gen.arrayBuffer();
-    await until(() => chunkAudioKey().then((k) => k !== null), 'chunk row update');
+    expect(await chunkAudioKey()).not.toBeNull();
 
     const obj = await env.BUCKET.get(`books/${BOOK_ID}/audio/0/0.mp3`);
     expect(obj).not.toBeNull();
@@ -458,21 +455,59 @@ describe('TTS audio endpoint', () => {
     expect(before.status).toBe(404);
 
     mockSpeech(200, AUDIO, { 'Content-Length': String(AUDIO.length) });
-    // Drain the response so the tee's client branch does not backpressure the
-    // background R2 persistence (a tee stalls when either branch stalls).
     const gen = await SELF.fetch(`${API}/api/books/${BOOK_ID}/chapters/0/chunks/0/audio`, {
       method: 'POST',
       headers: jsonHeaders,
       body: '{}',
     });
     await gen.arrayBuffer();
-    await until(() => chunkAudioKey().then((k) => k !== null), 'chunk row update');
+    expect(await chunkAudioKey()).not.toBeNull();
 
     const after = await SELF.fetch(`${API}/api/books/${BOOK_ID}/chapters/0/chunks/0/audio`, {
       headers: authHeaders,
     });
     expect(after.status).toBe(200);
     expect(new Uint8Array(await after.arrayBuffer())).toEqual(AUDIO);
+  });
+
+  it('has stored the audio before the response arrives, even if the body is never read', async () => {
+    // Regression: persistence used to run from a tee in waitUntil, which the
+    // runtime cuts off ~30s after the handler returns — slow renders were
+    // never recorded. Now the audio is in R2 and D1 before we answer.
+    await seedBook();
+    await configureModel();
+    mockSpeech(200, AUDIO); // no Content-Length either
+
+    const gen = await SELF.fetch(`${API}/api/books/${BOOK_ID}/chapters/0/chunks/0/audio`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: '{}',
+    });
+    expect(gen.status).toBe(200);
+    expect(gen.headers.get('Content-Length')).toBe(String(AUDIO.length));
+    expect(await chunkAudioKey()).toBe(`books/${BOOK_ID}/audio/0/0.mp3`);
+    const obj = await env.BUCKET.get(`books/${BOOK_ID}/audio/0/0.mp3`);
+    expect(new Uint8Array(await obj!.arrayBuffer())).toEqual(AUDIO);
+    const row = await env.DB
+      .prepare('SELECT bytes FROM chunks WHERE book_id = ? AND chapter_idx = 0 AND chunk_idx = 0')
+      .bind(BOOK_ID)
+      .first<{ bytes: number }>();
+    expect(row?.bytes).toBe(AUDIO.length);
+    await gen.arrayBuffer();
+  });
+
+  it('never stores an empty render', async () => {
+    await seedBook();
+    await configureModel();
+    mockSpeech(200, new Uint8Array(0));
+
+    const res = await SELF.fetch(`${API}/api/books/${BOOK_ID}/chapters/0/chunks/0/audio`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: '{}',
+    });
+    expect(res.status).toBe(502);
+    expect(await chunkAudioKey()).toBeNull();
   });
 
   it('never calls OpenRouter for a chunk with no text', async () => {

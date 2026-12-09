@@ -449,59 +449,51 @@ app.post('/api/books/:id/chapters/:chapterIdx/chunks/:chunkIdx/audio', async (c)
   }
 
   const key = r2Keys.audio(bookId, chapterIdx, chunkIdx);
-  const contentLength = Number(upstream.headers.get('content-length'));
-  const bytes = Number.isInteger(contentLength) && contentLength > 0 ? contentLength : null;
-  const [toR2, toClient] = upstream.body.tee();
 
-  // Persist in the background so the client stream starts immediately. If the
-  // upload fails the row stays ungenerated and the next request regenerates.
-  c.executionCtx.waitUntil(
-    (async () => {
-      try {
-        if (Number.isInteger(contentLength) && contentLength > 0) {
-          // R2 needs a known-length body; FixedLengthStream provides one for a
-          // tee branch (whose length is not directly visible).
-          const fixed = new FixedLengthStream(contentLength);
-          const putPromise = c.env.BUCKET.put(key, fixed.readable, {
-            httpMetadata: { contentType: 'audio/mpeg' },
-          });
-          // workerd does not implement pipeTo() between TransformStreams
-          // (tee branches are inter-transform streams), so pump by hand.
-          const reader = toR2.getReader();
-          const writer = fixed.writable.getWriter();
-          try {
-            for (;;) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              await writer.write(value);
-            }
-            await writer.close();
-          } finally {
-            reader.releaseLock();
-            writer.releaseLock();
-          }
-          await putPromise;
-        } else {
-          // R2 also needs a known length for stream bodies, and upstream
-          // omitted Content-Length — buffer this one chunk's bytes instead.
-          const data = await new Response(toR2).arrayBuffer();
-          await c.env.BUCKET.put(key, data, { httpMetadata: { contentType: 'audio/mpeg' } });
-        }
-        // New audio invalidates word timings recognized from any previous render.
-        await c.env.DB.prepare(
-          'UPDATE chunks SET audio_key = ?, voice = ?, model = ?, bytes = ?, created_at = ?, word_timings = NULL WHERE book_id = ? AND chapter_idx = ? AND chunk_idx = ?',
-        )
-          .bind(key, voice, model, bytes, Date.now(), bookId, chapterIdx, chunkIdx)
-          .run();
-      } catch (err) {
-        console.error('Audio persistence failed (will regenerate on next request):', err);
-      }
-    })(),
-  );
+  // Read the whole render, store it, then answer. Clients read the full body
+  // before playing anyway, so streaming bought nothing — and persisting from a
+  // tee in waitUntil raced the runtime: waitUntil gets ~30s once the handler
+  // returns, so any render slower than that was cut off mid-upload and never
+  // recorded (the chunk then had no server copy and no word timings). Storing
+  // first also means a chunk's audio is in R2 by the time any client holds it.
+  // The job runs under waitUntil so a client that disconnects mid-render still
+  // gets its audio stored if the render finishes within the grace period.
+  const render = (async () => {
+    const data = await upstream.arrayBuffer();
+    if (data.byteLength === 0) return data; // answered as a 502 below, never stored
+    try {
+      await c.env.BUCKET.put(key, data, { httpMetadata: { contentType: 'audio/mpeg' } });
+      // New audio invalidates word timings recognized from any previous render.
+      await c.env.DB.prepare(
+        'UPDATE chunks SET audio_key = ?, voice = ?, model = ?, bytes = ?, created_at = ?, word_timings = NULL WHERE book_id = ? AND chapter_idx = ? AND chunk_idx = ?',
+      )
+        .bind(key, voice, model, data.byteLength, Date.now(), bookId, chapterIdx, chunkIdx)
+        .run();
+    } catch (err) {
+      // Still hand the client its audio; the next request regenerates.
+      console.error('Audio persistence failed (will regenerate on next request):', err);
+    }
+    return data;
+  })();
+  c.executionCtx.waitUntil(render.catch(() => undefined));
 
-  const headers = new Headers({ 'Content-Type': 'audio/mpeg', 'X-Cache': 'miss' });
-  if (bytes !== null) headers.set('Content-Length', String(bytes));
-  return new Response(toClient, { headers });
+  let data: ArrayBuffer;
+  try {
+    data = await render;
+  } catch (err) {
+    console.error('Reading the OpenRouter audio failed:', err);
+    return errJson('OpenRouter audio stream failed — try again', 502);
+  }
+  if (data.byteLength === 0) {
+    return errJson('OpenRouter returned an empty audio body', 502);
+  }
+  return new Response(data, {
+    headers: {
+      'Content-Type': 'audio/mpeg',
+      'Content-Length': String(data.byteLength),
+      'X-Cache': 'miss',
+    },
+  });
 });
 
 app.get('/api/books/:id/chapters/:chapterIdx/chunks/:chunkIdx/audio', async (c) => {

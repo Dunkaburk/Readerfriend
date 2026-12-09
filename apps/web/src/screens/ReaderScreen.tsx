@@ -241,15 +241,24 @@ export function ReaderScreen() {
     };
   }, [chapter]);
 
-  // Paint the narrated chunk (§9.4 baseline).
+  // One highlight at a time (§9.4): while narrating, the setting picks the
+  // passage, the sentence or the word. Layering the passage tint under the
+  // sentence/word read as two competing highlights.
+  // Word mode needs the Highlight API (see reader/highlight.ts).
+  const requestedMode = highlightModeOf(settings);
+  const highlightMode = requestedMode === 'word' && !supportsHighlightApi() ? 'sentence' : requestedMode;
+
+  // Paint the passage: the narrated chunk in passage mode, or — when not
+  // narrating — where narration left off.
   useEffect(() => {
     const root = contentRef.current;
     if (!root || !chapter) return;
     if (shownChunk === null) return;
+    if (narratingHere && highlightMode !== 'chunk') return;
     const chunk = chapter.chunks.find((c) => c.chunkIdx === shownChunk);
     if (!chunk) return;
     return highlightChunk(root, segmentsRef.current, chunk.charStart, chunk.charEnd);
-  }, [shownChunk, chapter, mappedAt]);
+  }, [shownChunk, chapter, mappedAt, narratingHere, highlightMode]);
 
   /**
    * Auto-scroll to keep narrated text visible (§9.4 step 4): only when it is
@@ -272,10 +281,8 @@ export function ReaderScreen() {
   // Live sentence/word highlight (§9.4). Runs per animation frame against
   // the audio element's own clock (words last ~300ms; the store's 250ms tick
   // would skip some), and repaints only when the highlighted range changes.
-  // Word mode needs the Highlight API (see reader/highlight.ts) and word
-  // timings; chunks without timings yet show the estimated sentence only.
-  const requestedMode = highlightModeOf(settings);
-  const highlightMode = requestedMode === 'word' && !supportsHighlightApi() ? 'sentence' : requestedMode;
+  // Word timings, once a chunk has them, also place the sentence exactly;
+  // word mode shows the sentence only while its chunk's timings are pending.
   useEffect(() => {
     const root = contentRef.current;
     if (!root || !chapter || !bookId || chapterIdx === null) return;
@@ -296,15 +303,20 @@ export function ReaderScreen() {
       const timings = getAlignedWordTimings(bookId, chapterIdx, chunk.chunkIdx);
       const target = liveHighlightAt(chunk, clock.positionMs, clock.durationMs, timings?.words ?? null);
       const segments = segmentsRef.current;
+      const showWord = highlightMode === 'word' && timings !== null;
+      const sentence = showWord ? null : target.sentence;
+      const word = showWord ? target.word : null;
 
-      const nextSentence = target.sentence ? `${target.sentence.start}:${target.sentence.end}` : '';
+      const nextSentence = sentence ? `${sentence.start}:${sentence.end}` : '';
       if (nextSentence !== sentenceKey) {
         sentenceKey = nextSentence;
-        if (target.sentence) highlightSentence(root, segments, target.sentence.start, target.sentence.end);
-        else clearSentenceHighlight(root);
-        if (target.sentence && highlightMode === 'sentence') followOffset(target.sentence.start);
+        if (sentence) {
+          highlightSentence(root, segments, sentence.start, sentence.end);
+          followOffset(sentence.start);
+        } else {
+          clearSentenceHighlight(root);
+        }
       }
-      const word = highlightMode === 'word' ? target.word : null;
       const nextWord = word ? `${word.start}:${word.end}` : '';
       if (nextWord !== wordKey) {
         wordKey = nextWord;
