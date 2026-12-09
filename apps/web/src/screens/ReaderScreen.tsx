@@ -461,20 +461,20 @@ export function ReaderScreen() {
       setActive({ offset, chunkIdx: idx });
       setNarratedChunk(idx);
       if (idx === null) return;
-      // Sentence-level tap-to-play (§9.4): from the start of the tapped
-      // sentence. Narration resolves the position against the tapped chunk
-      // itself — its word timings, else its real duration once known — never
-      // a duration guessed from another chunk.
+      // Tap-to-play (§9.4): word mode starts at the tapped word, the other
+      // modes at the start of its sentence. Narration resolves the position
+      // against the tapped chunk itself — its word timings, else its real
+      // duration once known — never a duration guessed from another chunk.
       const chunk = chapter.chunks.find((c) => c.chunkIdx === idx);
-      const sentStart = chunk ? sentenceStartForOffset(chunk, offset) : null;
+      const from = highlightMode === 'word' ? offset : chunk ? sentenceStartForOffset(chunk, offset) : null;
       if (n.active && n.bookId === bookId && n.chapterIdx === chapterIdx) {
-        if (sentStart !== null) n.seekToChunkOffset(idx, sentStart);
+        if (from !== null) n.seekToChunkOffset(idx, from);
         else n.seekToChunk(idx);
       } else {
-        startNarration(idx, sentStart !== null ? { offset: sentStart } : undefined);
+        startNarration(idx, from !== null ? { offset: from } : undefined);
       }
     },
-    [chapter, bookId, chapterIdx, startNarration],
+    [chapter, bookId, chapterIdx, startNarration, highlightMode],
   );
 
   if (!data) {

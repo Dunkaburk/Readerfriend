@@ -14,7 +14,12 @@ import { generationQueue } from '../audio/generationQueue';
 import { ChunkNotGeneratedError, getCachedChunkAudio, resolveChunkAudio } from '../audio/audioStore';
 import { PingPongPlayer, type PlayerEvent } from '../audio/player';
 import { measureAudioDurationMs } from '../audio/duration';
-import { cancelPendingWordTimings, getAlignedWordTimings, requestWordTimings } from '../audio/wordTimings';
+import {
+  cancelPendingWordTimings,
+  getAlignedWordTimings,
+  requestWordTimings,
+  waitForWordTimings,
+} from '../audio/wordTimings';
 import { blobStore } from '../adapters/blobStore.dexie';
 
 /** §9.2 prefetch: keep at least this many chunks (~10 min audio) ahead. */
@@ -22,6 +27,8 @@ const AHEAD_CHUNKS = 5;
 const PROGRESS_INTERVAL_MS = 5_000;
 /** Start word-timed seeks slightly early so the first syllable is not clipped. */
 const SEEK_LEAD_MS = 100;
+/** How long a seek to a text position waits for timings already on the device. */
+const CACHED_TIMINGS_WAIT_MS = 400;
 
 /** The plan fields narration needs — local StoredChunk rows satisfy this. */
 export type NarratableChunk = Pick<Chunk, 'chunkIdx' | 'charStart' | 'charEnd' | 'text'> & {
@@ -202,6 +209,7 @@ export const useNarration = create<NarrationState>()((set, get) => ({
 
   prevChunk() {
     if (get().positionMs > 3000) {
+      clockFloor = null;
       player?.seek(0);
       set({ positionMs: 0 });
       return;
@@ -222,6 +230,7 @@ export const useNarration = create<NarrationState>()((set, get) => ({
     // Route through playChunk instead, which owns the wait.
     if (get().chunkIdx === chunkIdx && !get().waiting) {
       const ms = Math.max(0, positionMs);
+      clockFloor = null;
       player?.seek(ms);
       set({ positionMs: ms });
       return;
@@ -236,10 +245,11 @@ export const useNarration = create<NarrationState>()((set, get) => ({
     // Same rule as seekToChunkPosition: a pending cross-chunk wait owns the
     // player, so route through playChunk unless this chunk is loaded.
     if (get().chunkIdx === chunkIdx && !get().waiting && player) {
-      const ms = msForChunkOffset(sess, chunk, charOffset);
-      if (ms !== null) {
-        player.seek(ms);
-        set({ positionMs: ms });
+      const target = seekTargetForOffset(sess, chunk, charOffset);
+      holdClockAt(chunkIdx, target?.wordMs);
+      if (target) {
+        player.seek(target.ms);
+        set({ positionMs: target.ms });
       } else {
         player.seekFraction(fractionOf(chunk, charOffset));
         set({ positionMs: player.positionMs });
@@ -257,6 +267,7 @@ export const useNarration = create<NarrationState>()((set, get) => ({
       get().nextChunk();
       return;
     }
+    clockFloor = null;
     player.seek(Math.max(0, target));
     set({ positionMs: Math.max(0, target) });
   },
@@ -295,6 +306,13 @@ let player: PingPongPlayer | null = null;
  *  audio resolves, so the stale comparison silently discarded every
  *  cross-chunk wait's result and left the spinner stuck. */
 let playRequestSeq = 0;
+/**
+ * A word-timed seek starts the audio SEEK_LEAD_MS early. Until playback
+ * reaches the target word, the highlight clock reads that word's start, so
+ * the word (or sentence) before it never flashes up.
+ */
+let clockFloor: { chunkIdx: number; ms: number } | null = null;
+
 let progressTimer: ReturnType<typeof setInterval> | undefined;
 let queueUnsub: (() => void) | undefined;
 /** chunkIdx → object URL for the current session. */
@@ -350,11 +368,20 @@ async function playChunk(
   const url = existing ?? URL.createObjectURL(blob);
   if (!existing) urls.set(chunkIdx, url);
   noteChunkAudio(sess, chunkIdx, blob, true);
+  if (opts.startOffset !== undefined && !getAlignedWordTimings(sess.bookId, sess.chapterIdx, chunkIdx)) {
+    // Saved timings load in tens of milliseconds — worth a brief wait so a
+    // tap lands on the exact word instead of a position estimated from the
+    // character count.
+    await waitForWordTimings(sess.bookId, sess.chapterIdx, chunkIdx, CACHED_TIMINGS_WAIT_MS);
+    if (session !== sess || seq !== playRequestSeq || !player) return;
+  }
   player.loadQueue([{ url, chunkIdx }], 0);
   let startMs = opts.startMs;
+  clockFloor = null;
   if (opts.startOffset !== undefined) {
-    const ms = msForChunkOffset(sess, chunk, opts.startOffset);
-    if (ms !== null) startMs = ms;
+    const target = seekTargetForOffset(sess, chunk, opts.startOffset);
+    holdClockAt(chunkIdx, target?.wordMs);
+    if (target) startMs = target.ms;
     // No timings or measured duration yet: seek by fraction once the
     // element knows its duration (never against a guessed one).
     else player.seekFraction(fractionOf(chunk, opts.startOffset));
@@ -521,14 +548,26 @@ function fractionOf(chunk: NarratableChunk, charOffset: number): number {
 
 /**
  * Where a chapter text offset is spoken in its chunk: exact from word
- * timings, else proportional to the measured duration. Null when neither is
- * known yet — the caller then seeks by fraction once metadata loads.
+ * timings (`wordMs`, the word's own start; `ms` adds the seek lead), else
+ * proportional to the measured duration. Null when neither is known yet —
+ * the caller then seeks by fraction once metadata loads.
  */
-function msForChunkOffset(sess: Session, chunk: NarratableChunk, charOffset: number): number | null {
+function seekTargetForOffset(
+  sess: Session,
+  chunk: NarratableChunk,
+  charOffset: number,
+): { ms: number; wordMs?: number } | null {
   const timings = getAlignedWordTimings(sess.bookId, sess.chapterIdx, chunk.chunkIdx);
-  if (timings) return Math.max(0, msForOffset(timings.words, charOffset - chunk.charStart) - SEEK_LEAD_MS);
+  if (timings) {
+    const wordMs = msForOffset(timings.words, charOffset - chunk.charStart);
+    return { ms: Math.max(0, wordMs - SEEK_LEAD_MS), wordMs };
+  }
   const duration = sess.durations.get(chunk.chunkIdx);
-  return duration ? Math.round(fractionOf(chunk, charOffset) * duration) : null;
+  return duration ? { ms: Math.round(fractionOf(chunk, charOffset) * duration) } : null;
+}
+
+function holdClockAt(chunkIdx: number, wordMs: number | undefined): void {
+  clockFloor = wordMs === undefined ? null : { chunkIdx, ms: wordMs };
 }
 
 /**
@@ -542,11 +581,16 @@ export function getPlaybackClock(): PlaybackClock | null {
   if (!sess || !p) return null;
   const chunkIdx = p.currentChunkIdx;
   if (chunkIdx < 0) return null;
+  let positionMs = p.positionMs;
+  if (clockFloor) {
+    if (clockFloor.chunkIdx === chunkIdx && positionMs < clockFloor.ms) positionMs = clockFloor.ms;
+    else clockFloor = null; // reached the word, or moved on
+  }
   return {
     bookId: sess.bookId,
     chapterIdx: sess.chapterIdx,
     chunkIdx,
-    positionMs: p.positionMs,
+    positionMs,
     durationMs: sess.durations.get(chunkIdx) ?? p.durationMs,
   };
 }

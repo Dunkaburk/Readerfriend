@@ -98,6 +98,31 @@ export function subscribeWordTimings(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
+/**
+ * Resolves once a chunk's timings are no longer pending, or after
+ * `timeoutMs` — whichever comes first. Never rejects.
+ */
+export function waitForWordTimings(
+  bookId: string,
+  chapterIdx: number,
+  chunkIdx: number,
+  timeoutMs: number,
+): Promise<void> {
+  return new Promise((resolve) => {
+    const settled = () => getWordTimingsStatus(bookId, chapterIdx, chunkIdx) !== 'pending';
+    if (settled()) return resolve();
+    const done = () => {
+      clearTimeout(timer);
+      unsubscribe();
+      resolve();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    const unsubscribe = subscribeWordTimings(() => {
+      if (settled()) done();
+    });
+  });
+}
+
 function notify(): void {
   for (const listener of [...listeners]) listener();
 }

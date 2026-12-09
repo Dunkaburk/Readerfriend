@@ -95,15 +95,17 @@ vi.mock('../src/audio/wordTimings', () => {
     __aligned: aligned,
     requestWordTimings: vi.fn(),
     cancelPendingWordTimings: vi.fn(),
+    waitForWordTimings: vi.fn(async () => undefined),
     getAlignedWordTimings: vi.fn((b: string, c: number, i: number) => aligned.get(`${b}:${c}:${i}`) ?? null),
   };
 });
 vi.mock('../src/audio/duration', () => ({ measureAudioDurationMs: vi.fn(async () => null) }));
 
-const { useNarration } = await import('../src/state/narration');
+const { useNarration, getPlaybackClock } = await import('../src/state/narration');
 const wordTimingsModule = await import('../src/audio/wordTimings');
 const alignedTimings = (wordTimingsModule as unknown as { __aligned: Map<string, unknown> }).__aligned;
 const requestTimings = wordTimingsModule.requestWordTimings as ReturnType<typeof vi.fn>;
+const waitTimings = wordTimingsModule.waitForWordTimings as ReturnType<typeof vi.fn>;
 const { generateAndCache, getCachedChunkAudio, __cache } = await import('../src/audio/audioStore');
 const { generationQueue } = await import('../src/audio/generationQueue');
 const { PingPongPlayer } = await import('../src/audio/player');
@@ -383,6 +385,28 @@ describe('narration offset seeks (§9.4 tap-to-play)', () => {
     await useNarration.getState().start('b', 0, 'Chapter 1', chunks, 1, { offset: 150 });
     expect(useNarration.getState().chunkIdx).toBe(1);
     expect(useNarration.getState().positionMs).toBe(2900);
+  });
+
+  it('waits briefly for saved timings so a cold tap lands on the exact word', async () => {
+    cache.set('b:0:1', new Blob(['c1']));
+    // The timings are on the device but not yet in memory: they land while
+    // narration waits for them.
+    waitTimings.mockImplementationOnce(async () => timeChunk1());
+    await useNarration.getState().start('b', 0, 'Chapter 1', chunks, 1, { offset: 152 });
+    expect(waitTimings).toHaveBeenCalledWith('b', 0, 1, expect.any(Number));
+    expect(useNarration.getState().positionMs).toBe(2900); // the word at 150–155, with the lead
+  });
+
+  it("keeps the highlight on the tapped word through the seek's lead-in", async () => {
+    cache.set('b:0:1', new Blob(['c1']));
+    timeChunk1();
+    await useNarration.getState().start('b', 0, 'Chapter 1', chunks, 1, { offset: 150 });
+    // The audio starts 100ms early (2900ms); the highlight clock reads the word's own start.
+    expect(getPlaybackClock()!.positionMs).toBe(3000);
+
+    // Any other seek lets go of it.
+    useNarration.getState().seekToChunkPosition(1, 1_000);
+    expect(getPlaybackClock()!.positionMs).toBe(1000);
   });
 
   it('uses the measured duration when the chunk has no timings yet', async () => {

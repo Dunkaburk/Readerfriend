@@ -624,7 +624,8 @@ neighbours). The recognizer's text is never trusted, only its timing.
   audio element's clock, and the chunk duration comes from decoding the audio (the element's
   `duration` is a bitrate estimate for MP3s without an accurate Xing header).
 
-**Tap-to-play.** Tapping any paragraph should start audio from the chunk containing it. This falls
+**Tap-to-play.** Tapping any paragraph should start audio from the chunk containing it — from the
+tapped word in word highlight mode, else from the start of the tapped sentence. This falls
 out of the same offset mapping and is the feature that makes read-along feel good — do not skip it.
 
 ---

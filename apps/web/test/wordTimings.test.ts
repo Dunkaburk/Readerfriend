@@ -13,6 +13,7 @@ import {
   requestWordTimings,
   resetWordTimingsForTests,
   subscribeWordTimings,
+  waitForWordTimings,
 } from '../src/audio/wordTimings';
 import { installFetchMock, jsonResponse, restoreFetch, type FetchMock } from './fetch-mock';
 
@@ -159,6 +160,19 @@ describe('word timings store', () => {
     expect(getWordTimingsStatus('b', 0, 0)).toBe('pending');
     await vi.waitFor(() => expect(getWordTimingsStatus('b', 0, 0)).toBe('ready'));
     expect(notified).toBeGreaterThan(0);
+  });
+
+  it('waits for timings until they settle, or until the timeout', async () => {
+    await db.wordTimings.put({ bookId: 'b', chapterIdx: 0, chunkIdx: 0, timings: timings() });
+    requestWordTimings([target(0)], { front: true });
+    await waitForWordTimings('b', 0, 0, 5_000);
+    expect(getWordTimingsStatus('b', 0, 0)).toBe('ready');
+
+    // Never requested, so never settles: the timeout ends the wait.
+    const started = Date.now();
+    await waitForWordTimings('b', 0, 9, 50);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(40);
+    expect(getWordTimingsStatus('b', 0, 9)).toBe('pending');
   });
 
   it('retries the playing chunk after 3, 6 and 12 seconds, gives up, and asks again when requested', async () => {
