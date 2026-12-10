@@ -371,7 +371,7 @@ bottom bar with the Audiobook button. Tap the centre of the screen to toggle chr
 
 **Player** — a bar that slides up from the bottom when audio is active: play/pause, skip back/forward
 by chunk, 15-second seek, speed control, chapter position. Expandable to a full-screen player with
-cover art.
+cover art, where a **Speed read** button swaps the cover for speed reading (§9.5).
 
 **Settings** — voice and model selection, playback speed, theme (light/sepia/dark), font family,
 font size, line height, margin width, sync status, storage usage, and a "clear cached audio" action.
@@ -565,8 +565,10 @@ prepare for an offline trip, with a clear warning about the time it will take.
 - Ping-pong two audio elements: while chunk *n* plays, chunk *n+1* is preloaded into the other
   element. Swap on `ended`.
 - Wire up MediaSession: title, author, cover art, play/pause/next/previous/seek handlers.
-- Playback rate control: 0.75× to 2.0× in 0.25 steps. `HTMLAudioElement.preservesPitch` should be
-  true.
+- Playback rate control: a slider from 0.75× to 3.0× that snaps to 0.25 steps — a popover from the
+  bar, inline in the full-screen player, and in Settings. `HTMLAudioElement.preservesPitch` should
+  be true. The prefetch window grows with the rate (5 chunks at 1×, ⌈5 × rate⌉ above, at most
+  12) so generation and word timings keep the same wall-clock lead.
 - Persist position every few seconds into `progress`.
 - Handle the "chunk not yet generated" case gracefully: pause, show a spinner with generation
   progress, resume automatically when the chunk arrives.
@@ -636,6 +638,30 @@ neighbours). The recognizer's text is never trusted, only its timing.
 **Tap-to-play.** Tapping any paragraph should start audio from the chunk containing it — from the
 tapped word in word highlight mode, else from the start of the tapped sentence. This falls
 out of the same offset mapping and is the feature that makes read-along feel good — do not skip it.
+
+### 9.5 Speed reading (RSVP)
+
+The full-screen player's **Speed read** button replaces the cover with a vertical stream of single
+words that follows the narration, one word in focus at a time. The choice is remembered on the
+device (not synced).
+
+- **Layout.** The focus word sits in a band in the middle of the stage. Upcoming words wait above
+  it and spoken words move on below it, so the column falls one row per word (a short slide,
+  ≤110 ms and at most half the word's spoken length; instant with reduced motion). Context words
+  use the reader's font family and size and fade with distance; the focus word is 1.6× larger.
+- **Pivot letter.** Every word is aligned on its fixation letter (1st letter for 1-letter words,
+  2nd for 2–5, 3rd for 6–9, 4th for 10–13, 5th beyond), drawn in the accent colour on the focus
+  word and fixed at the centre, so the eye never moves sideways. Words too long to fit shrink.
+- **Words.** Display words come from the aligner's own word segmentation (`segmentWords`), with
+  the punctuation that clings to them (`said,` `“Hello`), so timed words map back by text offset.
+  Before a chunk's first word the previous chunk's last word stays in focus.
+- **Word timings only.** Speed reading follows word timings (§9.4) and never estimates. While it
+  is on screen, narration holds a chunk whose timings are still on their way — paused, with
+  "Syncing words…" — and plays once they arrive; pressing play during a hold plays without words.
+  Chunks whose timings will not come (poor match, over the daily recognition allowance, offline)
+  play without holding, and the stage says why.
+- Tapping a word in the stream jumps the narration there. The screen is kept awake (Wake Lock)
+  while speed reading plays.
 
 ---
 

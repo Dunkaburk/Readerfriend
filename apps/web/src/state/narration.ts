@@ -3,11 +3,13 @@
  * Resolves chunk audio (local blob → server cache → generation queue with
  * user-priority for the playhead), drives the ping-pong player, prefetches
  * generation ahead of the playhead (§9.2: stay ≥5 chunks in front), persists
- * listening progress every few seconds, and wires MediaSession.
+ * listening progress every few seconds, and wires MediaSession. While speed
+ * reading is on screen it holds playback until each chunk's word timings are
+ * in (§9.5).
  */
 
 import { create } from 'zustand';
-import { msForOffset, type Chunk } from '@readerfriend/shared';
+import { msForOffset, snapSpeed, type Chunk } from '@readerfriend/shared';
 import { db } from '../db/dexie';
 import { useSettingsStore } from './settings';
 import { generationQueue } from '../audio/generationQueue';
@@ -17,18 +19,27 @@ import { measureAudioDurationMs } from '../audio/duration';
 import {
   cancelPendingWordTimings,
   getAlignedWordTimings,
+  getWordTimingsStatus,
   requestWordTimings,
   waitForWordTimings,
 } from '../audio/wordTimings';
 import { blobStore } from '../adapters/blobStore.dexie';
 
-/** §9.2 prefetch: keep at least this many chunks (~10 min audio) ahead. */
+/** §9.2 prefetch: keep at least this many chunks (~10 min audio at 1×) ahead. */
 const AHEAD_CHUNKS = 5;
+/** Ceiling for the speed-scaled prefetch window (see aheadChunks). */
+const MAX_AHEAD_CHUNKS = 12;
 const PROGRESS_INTERVAL_MS = 5_000;
 /** Start word-timed seeks slightly early so the first syllable is not clipped. */
 const SEEK_LEAD_MS = 100;
 /** How long a seek to a text position waits for timings already on the device. */
 const CACHED_TIMINGS_WAIT_MS = 400;
+/**
+ * Longest a speed-reading hold waits for word timings before playing anyway.
+ * Failed requests normally give up well before this (the chunk then reads as
+ * unavailable and plays); this only bounds a request that never settles.
+ */
+const HOLD_MAX_MS = 180_000;
 
 /** The plan fields narration needs — local StoredChunk rows satisfy this. */
 export type NarratableChunk = Pick<Chunk, 'chunkIdx' | 'charStart' | 'charEnd' | 'text'> & {
@@ -62,6 +73,13 @@ interface NarrationState {
   rate: number;
   /** True while the playhead chunk is being generated (spinner). */
   waiting: boolean;
+  /**
+   * Speed reading is on screen (§9.5): playback needs each chunk's word
+   * timings, and holds until they arrive.
+   */
+  requireWordTimings: boolean;
+  /** True while playback is held for the playhead chunk's word timings. */
+  syncing: boolean;
   error: string | null;
 
   start(bookId: string, chapterIdx: number, chapterTitle: string, chunks: NarratableChunk[], startChunkIdx?: number, startAt?: StartAt): Promise<void>;
@@ -82,6 +100,8 @@ interface NarrationState {
   seekToChunkOffset(chunkIdx: number, charOffset: number): void;
   skip(seconds: number): void;
   setRate(rate: number): void;
+  /** Speed reading shown/hidden: hold playback for word timings while shown (§9.5). */
+  setRequireWordTimings(on: boolean): void;
 }
 
 export const useNarration = create<NarrationState>()((set, get) => ({
@@ -94,8 +114,10 @@ export const useNarration = create<NarrationState>()((set, get) => ({
   positionMs: 0,
   durationMs: 0,
   playing: false,
-  rate: useSettingsStore.getState().settings.speed,
+  rate: snapSpeed(useSettingsStore.getState().settings.speed),
   waiting: false,
+  requireWordTimings: false,
+  syncing: false,
   error: null,
 
   async start(bookId, chapterIdx, chapterTitle, chunks, startChunkIdx, startAt) {
@@ -106,10 +128,12 @@ export const useNarration = create<NarrationState>()((set, get) => ({
       byIdx.set(c.chunkIdx, c);
       if (c.durationMs) durations.set(c.chunkIdx, c.durationMs);
     }
+    holdOverride = null;
     session = {
       bookId,
       chapterIdx,
       chapterTitle,
+      chunks,
       byIdx,
       order: chunks.map((c) => c.chunkIdx),
       durations,
@@ -124,10 +148,14 @@ export const useNarration = create<NarrationState>()((set, get) => ({
       return;
     }
 
+    // The speed setting may have changed while nothing played (Settings
+    // screen, another device via sync) — start at the current one.
+    const rate = snapSpeed(useSettingsStore.getState().settings.speed);
     player = new PingPongPlayer();
     player.on(handlePlayerEvent);
-    player.setRate(get().rate);
+    player.setRate(rate);
     set({
+      rate,
       active: true,
       bookId,
       chapterIdx,
@@ -138,6 +166,7 @@ export const useNarration = create<NarrationState>()((set, get) => ({
       durationMs: 0,
       playing: false,
       waiting: false,
+      syncing: false,
       error: null,
     });
 
@@ -163,6 +192,8 @@ export const useNarration = create<NarrationState>()((set, get) => ({
       queueUnsub = undefined;
     }
     teardownMediaSession();
+    cancelHold();
+    holdOverride = null;
     cancelPendingWordTimings();
     if (wasActive) void persistProgress(posMs);
     player?.destroy();
@@ -182,6 +213,7 @@ export const useNarration = create<NarrationState>()((set, get) => ({
       durationMs: 0,
       playing: false,
       waiting: false,
+      syncing: false,
     });
   },
 
@@ -191,13 +223,23 @@ export const useNarration = create<NarrationState>()((set, get) => ({
   },
 
   play() {
-    if (!player) return;
-    player.play();
-    set({ playing: true });
+    if (!player || !session) return;
+    const chunkIdx = player.currentChunkIdx;
+    if (get().syncing) {
+      // "Play anyway": pressing play during a hold plays the chunk without
+      // its words rather than waiting on.
+      cancelHold();
+      holdOverride = chunkIdx;
+      player.play();
+      set({ playing: true });
+      return;
+    }
+    playOrHold(session, chunkIdx);
   },
 
   pause() {
     if (!player) return;
+    cancelHold(); // a paused hold must not resume by itself
     player.pause();
     set({ playing: false });
     void persistProgress();
@@ -272,12 +314,29 @@ export const useNarration = create<NarrationState>()((set, get) => ({
     set({ positionMs: Math.max(0, target) });
   },
 
-  setRate(rate) {
+  setRate(requested) {
+    const rate = snapSpeed(requested);
     set({ rate });
     player?.setRate(rate);
     // Speed is a synced setting (§6.1); local write now, server sync in the
     // sync task.
     useSettingsStore.getState().update({ speed: rate });
+    void refreshAhead(); // the prefetch window grows with the speed
+  },
+
+  setRequireWordTimings(on) {
+    if (get().requireWordTimings === on) return;
+    set({ requireWordTimings: on });
+    if (!session || !player) return;
+    if (on) {
+      // Turned on mid-chunk: hold now if this chunk's words are not in yet.
+      if (get().playing) playOrHold(session, player.currentChunkIdx);
+    } else if (get().syncing) {
+      // Speed reading closed during a hold: carry on playing.
+      cancelHold();
+      player.play();
+      set({ playing: true });
+    }
   },
 }));
 
@@ -288,6 +347,8 @@ interface Session {
   bookId: string;
   chapterIdx: number;
   chapterTitle: string;
+  /** The chapter's chunks in reading order, as passed to start(). */
+  chunks: NarratableChunk[];
   byIdx: Map<number, NarratableChunk>;
   order: number[];
   /** chunkIdx → exact audio length (decoded), filled as chunks resolve. */
@@ -312,6 +373,10 @@ let playRequestSeq = 0;
  * the word (or sentence) before it never flashes up.
  */
 let clockFloor: { chunkIdx: number; ms: number } | null = null;
+/** Bumped to cancel a speed-reading hold (§9.5) still waiting for timings. */
+let holdSeq = 0;
+/** The chunk the user chose to play without its words ("Play anyway"). */
+let holdOverride: number | null = null;
 
 let progressTimer: ReturnType<typeof setInterval> | undefined;
 let queueUnsub: (() => void) | undefined;
@@ -337,6 +402,7 @@ async function playChunk(
   const seq = ++playRequestSeq;
   const chunk = sess.byIdx.get(chunkIdx);
   if (!chunk) return;
+  cancelHold(); // this request supersedes any hold in progress
 
   let blob = await getCachedChunkAudio(sess.bookId, sess.chapterIdx, chunkIdx);
   // Superseded while the cache read was in flight — a newer tap/skip or a
@@ -375,6 +441,9 @@ async function playChunk(
     await waitForWordTimings(sess.bookId, sess.chapterIdx, chunkIdx, CACHED_TIMINGS_WAIT_MS);
     if (session !== sess || seq !== playRequestSeq || !player) return;
   }
+  // Paused first, so the load's chunkChange event is not mistaken for
+  // playback rolling into the next chunk; playOrHold below decides.
+  player.pause();
   player.loadQueue([{ url, chunkIdx }], 0);
   let startMs = opts.startMs;
   clockFloor = null;
@@ -392,10 +461,53 @@ async function playChunk(
     positionMs: startMs ?? 0,
     waiting: false,
     error: null,
-    playing: opts.autoplay,
+    playing: false,
   });
-  if (opts.autoplay) player.play();
+  if (opts.autoplay) playOrHold(sess, chunkIdx);
   void refreshAhead();
+}
+
+/**
+ * Speed reading (§9.5) cannot show a chunk without its word timings, so
+ * while it is on screen a chunk whose timings are still on their way does
+ * not play: playback holds ("Syncing words…") and starts once they arrive.
+ * Timings that will not come (poor match, over quota, offline) never hold.
+ */
+function needsHold(sess: Session, chunkIdx: number): boolean {
+  if (!useNarration.getState().requireWordTimings) return false;
+  if (holdOverride === chunkIdx) return false;
+  return getWordTimingsStatus(sess.bookId, sess.chapterIdx, chunkIdx) === 'pending';
+}
+
+/** Play the loaded chunk now, or hold until its word timings are in (§9.5). */
+function playOrHold(sess: Session, chunkIdx: number): void {
+  const p = player;
+  if (!p || session !== sess) return;
+  if (!needsHold(sess, chunkIdx)) {
+    cancelHold();
+    p.play();
+    useNarration.setState({ playing: true });
+    return;
+  }
+  p.pause();
+  const hold = ++holdSeq;
+  useNarration.setState({ playing: false, syncing: true });
+  requestTimings(sess, chunkIdx, true);
+  void waitForWordTimings(sess.bookId, sess.chapterIdx, chunkIdx, HOLD_MAX_MS).then(() => {
+    // Superseded: another chunk was asked for, the user paused or chose
+    // "Play anyway", speed reading closed, or the session ended.
+    if (hold !== holdSeq || session !== sess || player !== p) return;
+    useNarration.setState({ syncing: false });
+    if (p.currentChunkIdx !== chunkIdx) return;
+    p.play();
+    useNarration.setState({ playing: true });
+  });
+}
+
+/** Drop a waiting hold without starting playback. */
+function cancelHold(): void {
+  holdSeq++;
+  if (useNarration.getState().syncing) useNarration.setState({ syncing: false });
 }
 
 /**
@@ -465,7 +577,8 @@ async function refreshAhead(): Promise<void> {
 
   const queued = new Set(p.queuedIdxs());
   let contiguous = true; // no gap yet between the playhead and this chunk
-  for (let k = 1; k <= AHEAD_CHUNKS && pos + k < sess.order.length; k++) {
+  const ahead = aheadChunks(useNarration.getState().rate);
+  for (let k = 1; k <= ahead && pos + k < sess.order.length; k++) {
     // A chapter change or restart while an await is in flight: this refresh
     // belongs to the old session — the new one must feed its own player.
     if (session !== sess || player !== p) return;
@@ -508,6 +621,16 @@ async function refreshAhead(): Promise<void> {
       queued.add(idx);
     }
   }
+}
+
+/**
+ * Chunks to keep resolved ahead of the playhead. Faster playback eats the
+ * window faster while generation (25–70 s a chunk) and word timings take as
+ * long as ever, so the window grows with the speed — the same ~10 minutes of
+ * audio, in wall-clock time, up to a ceiling.
+ */
+export function aheadChunks(rate: number): number {
+  return Math.min(MAX_AHEAD_CHUNKS, Math.ceil(AHEAD_CHUNKS * Math.max(1, rate)));
 }
 
 /**
@@ -570,6 +693,11 @@ function holdClockAt(chunkIdx: number, wordMs: number | undefined): void {
   clockFloor = wordMs === undefined ? null : { chunkIdx, ms: wordMs };
 }
 
+/** The narrated chapter's chunks in reading order (speed reading, §9.5). */
+export function getNarrationChunks(): readonly NarratableChunk[] | null {
+  return session?.chunks ?? null;
+}
+
 /**
  * The live playback position for the highlight loop (§9.4), read from the
  * audio element on demand — not the 250ms store tick, which is too coarse
@@ -619,6 +747,10 @@ function handlePlayerEvent(ev: PlayerEvent): void {
       // The new playhead's timings jump the queue (and are asked for again
       // if an earlier request gave up).
       if (session) requestTimings(session, chunkIdx, true);
+      // Playback rolled on into this chunk (a load by playChunk happens
+      // paused and decides for itself): speed reading holds here until its
+      // words are in.
+      if (session && player?.playing && needsHold(session, chunkIdx)) playOrHold(session, chunkIdx);
       void persistProgress();
       void refreshAhead();
       break;

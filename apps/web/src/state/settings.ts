@@ -6,7 +6,7 @@
 
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import { DEFAULT_SETTINGS, type AppSettings } from '@readerfriend/shared';
+import { DEFAULT_SETTINGS, snapSpeed, type AppSettings } from '@readerfriend/shared';
 import { DEFAULT_TOKEN } from '../config';
 
 interface SettingsState {
@@ -20,10 +20,12 @@ interface SettingsState {
 
 /**
  * Fill settings a saved copy lacks — one written before the setting existed,
- * locally or on the server — from the defaults.
+ * locally or on the server — from the defaults, and bring the speed into the
+ * supported range.
  */
 export function withDefaultSettings(settings: Partial<AppSettings> | undefined): AppSettings {
-  return { ...DEFAULT_SETTINGS, ...settings };
+  const filled = { ...DEFAULT_SETTINGS, ...settings };
+  return { ...filled, speed: snapSpeed(filled.speed) };
 }
 
 export const useSettingsStore = create<SettingsState>()(

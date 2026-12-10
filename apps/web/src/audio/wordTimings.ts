@@ -92,6 +92,17 @@ export function getWordTimingsStatus(bookId: string, chapterIdx: number, chunkId
   return 'pending';
 }
 
+/**
+ * Why timings are unavailable across the board, if they are: the daily
+ * recognition allowance is used up (until `until`, epoch ms), or the server
+ * has no recognizer configured. Null otherwise.
+ */
+export function wordTimingsBlocked(): { reason: 'quota'; until: number } | { reason: 'disabled' } | null {
+  if (disabled) return { reason: 'disabled' };
+  if (Date.now() < pausedUntil) return { reason: 'quota', until: pausedUntil };
+  return null;
+}
+
 /** Be told whenever a chunk's status may have changed. Returns an unsubscribe function. */
 export function subscribeWordTimings(listener: () => void): () => void {
   listeners.add(listener);

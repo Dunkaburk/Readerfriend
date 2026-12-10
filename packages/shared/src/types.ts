@@ -123,6 +123,21 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoScroll: true,
 };
 
+/** Playback speed range (§9.3): 0.75× to 3×, in 0.25 steps. */
+export const SPEED_MIN = 0.75;
+export const SPEED_MAX = 3;
+export const SPEED_STEP = 0.25;
+
+/**
+ * A playback speed clamped to the supported range and snapped to the
+ * nearest step. Anything unusable (NaN, not a number) becomes 1×.
+ */
+export function snapSpeed(speed: unknown): number {
+  if (typeof speed !== 'number' || !Number.isFinite(speed)) return 1;
+  const clamped = Math.min(SPEED_MAX, Math.max(SPEED_MIN, speed));
+  return Math.round(clamped / SPEED_STEP) * SPEED_STEP;
+}
+
 /** What narration highlights, or null when highlighting is off. */
 export function highlightModeOf(settings: Partial<AppSettings>): HighlightMode | null {
   if (settings.sentenceHighlight === false) return null;

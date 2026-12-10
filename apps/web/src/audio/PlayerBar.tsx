@@ -6,9 +6,11 @@
  * being generated (§9.3), plus the daily-quota warning (§9.2). In word
  * highlight mode it says when the chunk's word timings are still syncing
  * (the reader shows the sentence until they arrive) or unavailable (§9.4).
+ * The expanded player can swap the cover for speed reading (§9.5).
  */
 
 import { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { highlightModeOf } from '@readerfriend/shared';
 import { blobStore } from '../adapters/blobStore.dexie';
@@ -18,6 +20,9 @@ import { useNarration } from '../state/narration';
 import { useSettingsStore } from '../state/settings';
 import { useGenerationStatus } from './useGenerationStatus';
 import { useWordTimingsStatus } from './useWordTimingsStatus';
+import { useHeldFor } from './useHeldFor';
+import { RsvpStage } from './RsvpStage';
+import { formatSpeed, SpeedSlider } from './SpeedSlider';
 import {
   generationQueue,
   DAILY_QUOTA,
@@ -25,21 +30,30 @@ import {
   RATE_INTERVAL_MS,
 } from './generationQueue';
 
-export const SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2] as const;
 /** Timings already on the device load in tens of milliseconds; don't flash the note for that. */
 const NOTE_DELAY_MS = 600;
 
-/** `value` once it has been non-null for `ms` (null right away). */
-function useHeldFor(value: string | null, ms: number): string | null {
-  const [held, setHeld] = useState(false);
-  const on = value !== null;
-  useEffect(() => {
-    setHeld(false);
-    if (!on) return;
-    const t = setTimeout(() => setHeld(true), ms);
-    return () => clearTimeout(t);
-  }, [on, ms]);
-  return on && held ? value : null;
+type PlayerView = 'cover' | 'rsvp';
+const VIEW_KEY = 'readerfriend.playerView';
+
+/** The expanded player's view, remembered on this device (not synced). */
+function usePlayerView(): [PlayerView, (v: PlayerView) => void] {
+  const [view, setView] = useState<PlayerView>(() => {
+    try {
+      return localStorage.getItem(VIEW_KEY) === 'rsvp' ? 'rsvp' : 'cover';
+    } catch {
+      return 'cover';
+    }
+  });
+  const choose = (v: PlayerView): void => {
+    setView(v);
+    try {
+      localStorage.setItem(VIEW_KEY, v);
+    } catch {
+      // Private mode or storage full: the choice just isn't remembered.
+    }
+  };
+  return [view, choose];
 }
 
 export function PlayerBar() {
@@ -58,6 +72,8 @@ export function PlayerBar() {
     NOTE_DELAY_MS,
   );
   const [expanded, setExpanded] = useState(false);
+  const [view, setView] = usePlayerView();
+  const speedReading = expanded && view === 'rsvp';
   const [meta, setMeta] = useState<{ title: string; author: string | null; coverKey: string | null } | null>(null);
 
   const bookId = narration.bookId;
@@ -103,21 +119,49 @@ export function PlayerBar() {
 
   const chapterTitle = narration.chapterTitle ?? 'Narration';
   const chunkNum = (narration.chunkIdx ?? 0) + 1;
-  const position = `Chunk ${chunkNum} / ${narration.totalChunks}${wordsNote ? ` · ${wordsNote}` : ''}`;
+  // Speed reading shows its own sync status on the stage.
+  const note = speedReading ? null : wordsNote;
+  const position = `Chunk ${chunkNum} / ${narration.totalChunks}${note ? ` · ${note}` : ''}`;
 
   const controls = (
     <PlayerControls narration={narration} big={expanded} />
   );
 
   if (expanded) {
+    const generation = (
+      <GenerationLine
+        waiting={narration.waiting}
+        gen={gen}
+        bookId={bookId}
+        ready={readyCount ?? null}
+        total={narration.totalChunks}
+        chapterTitle={narration.chapterTitle}
+        centered
+      />
+    );
+    const speed = <SpeedRow rate={narration.rate} onChange={(r) => narration.setRate(r)} />;
     return (
       <div className="fixed inset-0 z-40 flex flex-col bg-surface" role="dialog" aria-label="Now playing">
-        <div className="flex items-center justify-between px-4 pt-[max(1rem,env(safe-area-inset-top))]">
-          <p className="truncate text-xs uppercase tracking-wide text-muted">{meta?.title ?? ''}</p>
+        <div className="flex items-center justify-between gap-2 px-4 pt-[max(1rem,env(safe-area-inset-top))]">
+          <p className="min-w-0 flex-1 truncate text-xs uppercase tracking-wide text-muted">{meta?.title ?? ''}</p>
+          <button
+            type="button"
+            onClick={() => setView(view === 'rsvp' ? 'cover' : 'rsvp')}
+            aria-pressed={view === 'rsvp'}
+            className={
+              'inline-flex h-11 shrink-0 items-center rounded-full border px-4 text-xs font-medium ' +
+              (view === 'rsvp'
+                ? 'border-accent bg-accent text-white'
+                : 'border-black/15 text-muted hover:bg-black/5 hover:text-fg dark:border-white/20 dark:hover:bg-white/5')
+            }
+            title={view === 'rsvp' ? 'Show the cover' : 'Speed read along with the narration'}
+          >
+            {view === 'rsvp' ? 'Cover' : 'Speed read'}
+          </button>
           <button
             type="button"
             onClick={() => setExpanded(false)}
-            className="inline-flex h-11 items-center gap-1.5 rounded-full border border-black/15 px-4 text-xs font-medium text-muted hover:bg-black/5 hover:text-fg dark:border-white/20 dark:hover:bg-white/5"
+            className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-full border border-black/15 px-4 text-xs font-medium text-muted hover:bg-black/5 hover:text-fg dark:border-white/20 dark:hover:bg-white/5"
             aria-label="Minimise player — back to reading"
             title="Back to reading"
           >
@@ -133,39 +177,49 @@ export function PlayerBar() {
             Back to reading
           </button>
         </div>
-        {/* Scrollable center column: auto centering degrades to scrollable
-            top-alignment when the stack outgrows the viewport, so the cover
-            never gets squashed and nothing clips out of reach. */}
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="flex min-h-full flex-col items-center justify-center gap-5 px-8 pt-6 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
-            <div className="aspect-[2/3] w-36 shrink-0 overflow-hidden rounded-lg shadow-lg sm:w-48">
-              <CoverArt coverKey={meta?.coverKey ?? null} title={meta?.title ?? ''} />
+        {view === 'rsvp' ? (
+          // Speed reading: the stage takes all the height the controls leave.
+          <div className="flex min-h-0 flex-1 flex-col items-center gap-3 px-4 pt-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
+            <div className="min-h-40 w-full max-w-2xl flex-1">
+              <RsvpStage />
             </div>
             <div className="w-full max-w-md text-center">
-              <p className="truncate text-lg text-fg">{chapterTitle}</p>
-              <p className="mt-1 text-sm text-muted">{meta?.author ?? ''}</p>
+              <p className="truncate text-sm text-fg">{chapterTitle}</p>
+              <p className="text-xs text-muted tabular-nums">{position}</p>
             </div>
-            <p className="text-sm text-muted tabular-nums">{position}</p>
-            <GenerationLine
-              waiting={narration.waiting}
-              gen={gen}
-              bookId={bookId}
-              ready={readyCount ?? null}
-              total={narration.totalChunks}
-              chapterTitle={narration.chapterTitle}
-              centered
-            />
+            {generation}
             {controls}
+            {speed}
             <QuotaLine gen={gen} />
-            <BulkGeneration
-              bookId={bookId}
-              chapterIdx={narration.chapterIdx}
-              chapterPending={chapterPending ?? []}
-              bookPending={bookPending ?? 0}
-              gen={gen}
-            />
           </div>
-        </div>
+        ) : (
+          /* Scrollable center column: auto centering degrades to scrollable
+              top-alignment when the stack outgrows the viewport, so the cover
+              never gets squashed and nothing clips out of reach. */
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <div className="flex min-h-full flex-col items-center justify-center gap-5 px-8 pt-6 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
+              <div className="aspect-[2/3] w-36 shrink-0 overflow-hidden rounded-lg shadow-lg sm:w-48">
+                <CoverArt coverKey={meta?.coverKey ?? null} title={meta?.title ?? ''} />
+              </div>
+              <div className="w-full max-w-md text-center">
+                <p className="truncate text-lg text-fg">{chapterTitle}</p>
+                <p className="mt-1 text-sm text-muted">{meta?.author ?? ''}</p>
+              </div>
+              <p className="text-sm text-muted tabular-nums">{position}</p>
+              {generation}
+              {controls}
+              {speed}
+              <QuotaLine gen={gen} />
+              <BulkGeneration
+                bookId={bookId}
+                chapterIdx={narration.chapterIdx}
+                chapterPending={chapterPending ?? []}
+                bookPending={bookPending ?? 0}
+                gen={gen}
+              />
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -281,26 +335,59 @@ function PlayerControls({ narration, big }: { narration: ReturnType<typeof useNa
       >
         ⏭
       </button>
-      <SpeedButton narration={narration} />
+      {!big && <SpeedButton narration={narration} />}
     </div>
   );
 }
 
-/** Cycles 0.75× → 2.0× in 0.25 steps (§9.3). */
+/** The bar's speed control: shows the speed, opens a slider (§9.3). */
 function SpeedButton({ narration }: { narration: ReturnType<typeof useNarration.getState> }) {
-  const next = () => {
-    const i = SPEEDS.findIndex((s) => Math.abs(s - narration.rate) < 0.01);
-    narration.setRate(SPEEDS[(i + 1) % SPEEDS.length]!);
-  };
+  const [open, setOpen] = useState(false);
   return (
-    <button
-      type="button"
-      onClick={next}
-      className="ml-1 flex h-11 min-w-11 items-center justify-center rounded px-1 text-xs text-muted tabular-nums hover:text-fg"
-      aria-label={`Playback speed ${narration.rate}×, tap to change`}
-    >
-      {narration.rate}×
-    </button>
+    <div className="relative ml-1">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        className="flex h-11 min-w-11 items-center justify-center rounded px-1 text-xs text-muted tabular-nums hover:text-fg"
+        aria-label={`Playback speed ${formatSpeed(narration.rate)}, tap to change`}
+      >
+        {formatSpeed(narration.rate)}
+      </button>
+      {open && (
+        <>
+          {/* Portaled: the bar's backdrop blur makes it the containing block
+              for fixed children, so an inset-0 catcher inside it would only
+              cover the bar. Below the bar (z-40), above the reader. */}
+          {createPortal(
+            <button
+              type="button"
+              aria-label="Close speed control"
+              onClick={() => setOpen(false)}
+              className="fixed inset-0 z-30 h-full w-full cursor-default"
+            />,
+            document.body,
+          )}
+          <div className="absolute bottom-full right-0 z-50 mb-2 w-64 rounded-lg border border-black/10 bg-surface p-3 shadow-lg dark:border-white/15">
+            <SpeedRow rate={narration.rate} onChange={(r) => narration.setRate(r)} compact />
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+/** Label + slider for the playback speed. */
+function SpeedRow({ rate, onChange, compact }: { rate: number; onChange(rate: number): void; compact?: boolean }) {
+  const id = compact ? 'player-speed-popover' : 'player-speed';
+  return (
+    <div className={compact ? 'w-full' : 'w-full max-w-md px-4'}>
+      <label htmlFor={id} className="flex items-baseline justify-between text-xs text-muted">
+        <span>Speed</span>
+        <span className="tabular-nums text-fg">{formatSpeed(rate)}</span>
+      </label>
+      <SpeedSlider id={id} value={rate} onChange={onChange} className="mt-1" />
+    </div>
   );
 }
 

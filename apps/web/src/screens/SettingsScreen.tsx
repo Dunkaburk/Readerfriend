@@ -15,6 +15,7 @@ import { useSettingsStore } from '../state/settings';
 import { useNarration } from '../state/narration';
 import { useSyncStatus, runSync, resetSyncWatermark } from '../sync/engine';
 import { dropCachedChunkAudio } from '../audio/audioStore';
+import { formatSpeed, SpeedSlider } from '../audio/SpeedSlider';
 import { BackLink } from './ReaderScreen';
 import { ListeningControls } from '../components/ListeningControls';
 
@@ -146,23 +147,18 @@ function NarrationSection() {
       )}
 
       <label className="mt-3 block text-sm text-fg" htmlFor="tts-speed">
-        Playback speed — {settings.speed.toFixed(2).replace(/0$/, '').replace(/\.$/, '.0')}×
+        Playback speed — {formatSpeed(settings.speed)}
       </label>
-      <input
+      <SpeedSlider
         id="tts-speed"
-        type="range"
-        min={0.75}
-        max={2}
-        step={0.25}
         value={settings.speed}
-        onChange={(ev) => {
-          const rate = Number(ev.target.value);
+        onChange={(rate) => {
           update({ speed: rate });
           // Apply immediately when narration is running.
           const n = useNarration.getState();
           if (n.active) n.setRate(rate);
         }}
-        className="mt-2 w-full accent-[var(--accent)]"
+        className="mt-2"
       />
     </section>
   );
