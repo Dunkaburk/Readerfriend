@@ -641,27 +641,38 @@ out of the same offset mapping and is the feature that makes read-along feel goo
 
 ### 9.5 Speed reading (RSVP)
 
-The full-screen player's **Speed read** button replaces the cover with a vertical stream of single
-words that follows the narration, one word in focus at a time. The choice is remembered on the
-device (not synced).
+The full-screen player's **Speed read** button replaces the cover with speed reading: one word in
+focus at a time, with the chapter laid out around it in ordinary lines. The choice is remembered on
+the device (not synced).
 
-- **Layout.** The focus word sits in a band in the middle of the stage. Upcoming words wait above
-  it and spoken words move on below it, so the column falls one row per word (a short slide,
-  ≤110 ms and at most half the word's spoken length; instant with reduced motion). Context words
-  use the reader's font family and size and fade with distance; the focus word is 1.6× larger.
-- **Pivot letter.** Every word is aligned on its fixation letter (1st letter for 1-letter words,
-  2nd for 2–5, 3rd for 6–9, 4th for 10–13, 5th beyond), drawn in the accent colour on the focus
-  word and fixed at the centre, so the eye never moves sideways. Words too long to fit shrink.
-- **Words.** Display words come from the aligner's own word segmentation (`segmentWords`), with
-  the punctuation that clings to them (`said,` `“Hello`), so timed words map back by text offset.
-  Before a chunk's first word the previous chunk's last word stays in focus.
+- **Layout.** The focus word sits alone in a band in the middle of the stage, 1.6× the reader's
+  font size. Around it the chapter is wrapped into lines (the reader's font family and size,
+  about the reader's measure, paragraphs starting new lines), fading with distance: text already
+  spoken above the band, text to come below it.
+- **Flow.** The line being read is split by the focus word. Its spoken words appear one by one on
+  the row just above the band; its coming words vanish one by one from the row just below. Words
+  keep their places on the line throughout. When the line is done — the row below empty, the row
+  above full — the text scrolls up a row (≤160 ms; instant with reduced motion).
+- **Pivot letter.** The focus word is aligned on its fixation letter (1st letter for 1-letter
+  words, 2nd for 2–5, 3rd for 6–9, 4th for 10–13, 5th beyond), drawn in the accent colour and fixed
+  at the centre, so the eye never moves sideways. Words too long to fit shrink.
+- **Words.** Display words come from the aligner's own word segmentation (`segmentWords`) over the
+  chapter text, with the punctuation that clings to them (`said,` `“Hello`), so timed words map
+  back by text offset. Before a chunk's first word the word before it stays in focus.
 - **Word timings only.** Speed reading follows word timings (§9.4) and never estimates. While it
   is on screen, narration holds a chunk whose timings are still on their way — paused, with
   "Syncing words…" — and plays once they arrive; pressing play during a hold plays without words.
   Chunks whose timings will not come (poor match, over the daily recognition allowance, offline)
   play without holding, and the stage says why.
-- Tapping a word in the stream jumps the narration there. The screen is kept awake (Wake Lock)
+- **Scrolling while paused.** Paused, the whole layout — lines, band and focus word together —
+  scrolls by drag or wheel to look back or ahead; the focus word stays the same, and the view stops
+  where the chapter's first or last line reaches the centre. Pressing play glides back to the focus
+  word, as does a "Back to the current word" button.
+- Tapping a word in the surrounding text makes it the focus word and jumps the narration there —
+  still paused if it was paused, even into another chunk. The screen is kept awake (Wake Lock)
   while speed reading plays.
+- Words written without a space between them (`rust-coloured`) are set side by side and break only
+  after a hyphen or dash; a spaced dash keeps its space.
 
 ---
 

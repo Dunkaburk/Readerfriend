@@ -96,8 +96,10 @@ interface NarrationState {
   /**
    * Jump to where a chapter text offset is spoken (sentence taps, §9.4):
    * exact with word timings, else by fraction of the chunk's real duration.
+   * A jump into another chunk starts playing unless `autoplay` is false
+   * (speed reading keeps a pause paused, §9.5).
    */
-  seekToChunkOffset(chunkIdx: number, charOffset: number): void;
+  seekToChunkOffset(chunkIdx: number, charOffset: number, opts?: { autoplay?: boolean }): void;
   skip(seconds: number): void;
   setRate(rate: number): void;
   /** Speed reading shown/hidden: hold playback for word timings while shown (§9.5). */
@@ -280,7 +282,7 @@ export const useNarration = create<NarrationState>()((set, get) => ({
     void playChunk(chunkIdx, { autoplay: true, startMs: positionMs > 0 ? positionMs : undefined });
   },
 
-  seekToChunkOffset(chunkIdx, charOffset) {
+  seekToChunkOffset(chunkIdx, charOffset, opts) {
     const sess = session;
     const chunk = sess?.byIdx.get(chunkIdx);
     if (!sess || !chunk) return;
@@ -298,7 +300,7 @@ export const useNarration = create<NarrationState>()((set, get) => ({
       }
       return;
     }
-    void playChunk(chunkIdx, { autoplay: true, startOffset: charOffset });
+    void playChunk(chunkIdx, { autoplay: opts?.autoplay ?? true, startOffset: charOffset });
   },
 
   skip(seconds) {

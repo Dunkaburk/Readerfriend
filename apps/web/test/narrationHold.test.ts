@@ -252,3 +252,26 @@ describe('speed reading holds playback for word timings', () => {
     expect(n().syncing).toBe(false);
   });
 });
+
+describe('jumping to a word while paused (speed reading, §9.5)', () => {
+  it('stays paused when the word is in another chunk and autoplay is off', async () => {
+    await start('j1', false);
+    await vi.waitFor(() => expect(n().playing).toBe(true));
+    n().pause();
+
+    n().seekToChunkOffset(1, chunks[1]!.charStart + 8, { autoplay: false });
+    await vi.waitFor(() => expect(n().chunkIdx).toBe(1));
+    expect(n().playing).toBe(false);
+    expect(getPlaybackClock()?.chunkIdx).toBe(1);
+  });
+
+  it('still starts playing by default, as reader taps do', async () => {
+    await start('j2', false);
+    await vi.waitFor(() => expect(n().playing).toBe(true));
+    n().pause();
+
+    n().seekToChunkOffset(1, chunks[1]!.charStart + 8);
+    await vi.waitFor(() => expect(n().chunkIdx).toBe(1));
+    await vi.waitFor(() => expect(n().playing).toBe(true));
+  });
+});
